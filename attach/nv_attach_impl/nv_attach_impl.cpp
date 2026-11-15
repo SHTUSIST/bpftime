@@ -11,6 +11,9 @@
 #include "nv_elf_introspect.hpp"
 // #include "spdlog/common.h"
 #include "spdlog/spdlog.h"
+#ifdef ENABLE_BPFTIME_VERIFIER
+#include <gpu_verifier.hpp>
+#endif
 #include <asm/unistd.h> // For architecture-specific syscall numbers
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/post.hpp>
@@ -41,6 +44,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <fcntl.h>
 #include <sys/ptrace.h>
 #include <sys/mman.h>
@@ -117,6 +121,32 @@ static std::vector<std::filesystem::path> split_by_colon(const std::string &str)
 	}
 	return result;
 }
+
+#ifdef ENABLE_BPFTIME_VERIFIER
+static std::map<int, bpftime::verifier::BpftimeMapDescriptor>
+build_gpu_verifier_map_descriptors(
+	const std::vector<bpftime::attach::MapBasicInfo> &maps)
+{
+	std::map<int, bpftime::verifier::BpftimeMapDescriptor> descriptors;
+	for (size_t fd = 0; fd < maps.size(); ++fd) {
+		const auto &m = maps[fd];
+		if (!m.enabled)
+			continue;
+		descriptors.emplace(
+			static_cast<int>(fd),
+			bpftime::verifier::BpftimeMapDescriptor{
+				static_cast<int>(fd),
+				static_cast<uint32_t>(m.map_type),
+				static_cast<unsigned int>(m.key_size),
+				static_cast<unsigned int>(m.value_size),
+				static_cast<unsigned int>(m.max_entries),
+				static_cast<unsigned int>(-1),
+			});
+	}
+	return descriptors;
+}
+#endif
+
 #define CUDA_DRIVER_CHECK_NO_EXCEPTION(expr, message)                          \
 	do {                                                                   \
 		if (auto err = expr; err != CUDA_SUCCESS) {                    \
@@ -185,6 +215,31 @@ int nv_attach_impl::create_attach_with_ebpf_callback(
 		}
 	}
 	if (matched) {
+#ifdef ENABLE_BPFTIME_VERIFIER
+		const auto &section_name = data.program_name.empty() ?
+						   attach_point_name :
+						   data.program_name;
+		if (data.verifier_mode == BPFTIME_NO_VERIFY) {
+			SPDLOG_INFO("Skipping GPU eBPF verification for {}",
+				    section_name);
+		} else if (const auto err =
+				   bpftime::verifier::gpu::verify_gpu_program(
+					   data.instructions.data(),
+					   data.instructions.size(),
+					   section_name,
+					   build_gpu_verifier_map_descriptors(
+						   data.map_basic_info))) {
+			if (data.verifier_mode == BPFTIME_VERIFIER_STRICT) {
+				SPDLOG_ERROR(
+					"GPU eBPF verification failed for {}: {}",
+					section_name, *err);
+				return GPU_VERIFIER_REJECTED;
+			}
+			SPDLOG_WARN(
+				"GPU eBPF verification failed for {}: {}; continuing",
+				section_name, *err);
+		}
+#endif
 		enabled.store(true, std::memory_order_release);
 		auto id = this->allocate_id();
 		nv_attach_entry entry;
