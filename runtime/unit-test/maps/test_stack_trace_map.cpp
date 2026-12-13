@@ -401,6 +401,17 @@ TEST_CASE("Test stack trace map 7: same-bucket reuse, lookup and non-blocking de
 }
 
 #if defined(__linux__)
+namespace bpftime
+{
+struct stack_trace_map_test_access {
+	static robust_shm_recovering_mutex &stripe(stack_trace_map_impl &impl,
+						   uint32_t id)
+	{
+		return impl.stripes[id % stack_trace_map_impl::LOCK_STRIPES];
+	}
+};
+} // namespace bpftime
+
 TEST_CASE("Test stack trace map 8: cross-process SIGKILL recovers stripe lock")
 {
 	constexpr uint32_t max_entries = 64;
@@ -417,31 +428,42 @@ TEST_CASE("Test stack trace map 8: cross-process SIGKILL recovers stripe lock")
 		stack_trace_map::hash_stack_frames(stk1.data(), stk1.size()) %
 		max_entries);
 
-	// Repeatedly kill a child hammering the same stripe; parent must always
-	// recover and complete syscall delete + refill without deadlocking.
+	// Each round the child dies while it holds the target bucket's stripe.
+	// The parent's hot-path fill (trylock) and syscall delete (blocking
+	// lock) must both recover it instead of failing or deadlocking.
 	for (int round = 0; round < 5; ++round) {
+		int ready[2];
+		REQUIRE(pipe(ready) == 0);
 		pid_t pid = fork();
 		REQUIRE(pid >= 0);
 		if (pid == 0) {
+			close(ready[0]);
 			managed_shared_memory child_mem(open_only, shm_name);
 			auto *child_impl =
 				child_mem.find<stack_trace_map_impl>(
 					"stack_map").first;
-			for (;;) {
-				child_impl->fill_stack_trace(
-					stk1.data(), stk1.size(), true, false);
-				child_impl->fill_stack_trace(
-					stk2.data(), stk2.size(), true, false);
-			}
-			_exit(0);
+			child_impl->fill_stack_trace(
+				round % 2 ? stk2.data() : stk1.data(),
+				stk1.size(), true, false);
+			if (!stack_trace_map_test_access::stripe(*child_impl,
+								 target_id)
+				     .lock())
+				_exit(1);
+			char c = 1;
+			if (write(ready[1], &c, 1) != 1)
+				_exit(1);
+			for (;;)
+				pause();
 		}
-		usleep(2000);
+		close(ready[1]);
+		char c = 0;
+		REQUIRE(read(ready[0], &c, 1) == 1);
+		close(ready[0]);
 		REQUIRE(kill(pid, SIGKILL) == 0);
 		int status = 0;
 		REQUIRE(waitpid(pid, &status, 0) == pid);
 		REQUIRE(WIFSIGNALED(status));
 
-		// Parent must never deadlock on either fill or delete.
 		int ret = impl->fill_stack_trace(stk1.data(), stk1.size(), true,
 						 false);
 		REQUIRE(ret == static_cast<int>(target_id));

@@ -52,6 +52,8 @@ class stack_trace_map_impl {
 		return index < max_entries ? index : (errno = ENOENT, -1);
 	}
 	int remove_locked(const void *key, void *value_out, bool from_syscall);
+	// Unit tests hold a stripe directly to kill its owner inside the lock.
+	friend struct stack_trace_map_test_access;
     public:
 	// Per-bucket stripes replace the handler's global map_lock.
 	static constexpr bool should_lock = false;
