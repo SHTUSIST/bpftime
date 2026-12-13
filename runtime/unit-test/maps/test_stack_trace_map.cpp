@@ -4,11 +4,14 @@
 #include "spdlog/spdlog.h"
 #include "unit-test/common_def.hpp"
 #include <algorithm>
+#include <atomic>
+#include <barrier>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <map>
 #include <random>
+#include <thread>
 #include <vector>
 static const test_shm_name SHM_NAME("BPFTIME_TEST_STACK_TRACE_MAP");
 using namespace bpftime;
@@ -227,4 +230,106 @@ TEST_CASE("Test stack trace map 5: fast hash comparison keeps legacy id reuse")
 	REQUIRE(id2 == id1);
 	int id3 = impl.fill_stack_trace(stk2.data(), stk2.size(), true, true);
 	REQUIRE(id3 == id1);
+}
+
+// Real multi-thread exercise of the preallocated bucket table. Each worker
+// owns a disjoint range of bucket ids, so correctness checks stay
+// deterministic while fills, lock-free lookups and deletes run concurrently
+// on shared stripe mutexes.
+TEST_CASE("Test stack trace map 6: concurrent fill, lookup and delete")
+{
+	constexpr uint32_t max_entries = 256;
+	constexpr uint32_t max_frames = 16;
+	constexpr unsigned thread_count = 8;
+	constexpr uint32_t per_thread = max_entries / thread_count;
+
+	shm_remove remover(SHM_NAME);
+	managed_shared_memory mem(create_only, SHM_NAME, 20 << 20);
+	stack_trace_map_impl impl(mem, 4, max_frames * sizeof(uint64_t),
+				  max_entries);
+
+	// Stacks chosen so each hashes into its owner's partition; one unique
+	// stack per bucket keeps later deletes unambiguous.
+	std::vector<std::vector<std::vector<uint64_t>>> stacks(thread_count);
+	for (unsigned t = 0; t < thread_count; ++t) {
+		std::mt19937 gen(0xC0FFEEu + t);
+		std::uniform_int_distribution<uint64_t> rand(1, UINT64_MAX);
+		stacks[t].resize(per_thread);
+		for (uint32_t k = 0; k < per_thread; ++k) {
+			uint32_t id = t * per_thread + k;
+			std::vector<uint64_t> s;
+			do {
+				s.clear();
+				size_t len = 2 + (rand(gen) % 5);
+				for (size_t j = 0; j < len; ++j)
+					s.push_back(rand(gen));
+			} while (static_cast<uint32_t>(
+					 stack_trace_map::hash_stack_frames(
+						 s.data(), s.size()) %
+					 max_entries) != id);
+			stacks[t][k] = std::move(s);
+		}
+	}
+
+	std::barrier sync(thread_count);
+	std::atomic<unsigned> busy_skips(0);
+	auto worker = [&](unsigned t) {
+		// Concurrent fill: trylock contention may return -EBUSY, in
+		// which case the event is retried instead of blocking.
+		for (uint32_t k = 0; k < per_thread; ++k) {
+			uint32_t id = t * per_thread + k;
+			int ret;
+			do {
+				ret = impl.fill_stack_trace(
+					stacks[t][k].data(),
+					stacks[t][k].size(), true, false);
+				if (ret == -EBUSY) {
+					busy_skips.fetch_add(1);
+					std::this_thread::yield();
+				}
+			} while (ret == -EBUSY);
+			REQUIRE(ret == static_cast<int>(id));
+		}
+		sync.arrive_and_wait();
+
+		// Concurrent lock-free lookup: content and zero padding past
+		// the recorded frames must stay intact under other workers.
+		for (int round = 0; round < 100; ++round) {
+			for (uint32_t k = 0; k < per_thread; ++k) {
+				uint32_t id = t * per_thread + k;
+				auto *got = static_cast<uint64_t *>(
+					impl.elem_lookup(&id));
+				REQUIRE(got != nullptr);
+				const auto &s = stacks[t][k];
+				for (size_t j = 0; j < s.size(); ++j)
+					REQUIRE(got[j] == s[j]);
+				for (size_t j = s.size(); j < max_frames; ++j)
+					REQUIRE(got[j] == 0);
+			}
+		}
+		sync.arrive_and_wait();
+
+		// Concurrent delete on disjoint buckets.
+		for (uint32_t k = 0; k < per_thread; ++k) {
+			uint32_t id = t * per_thread + k;
+			REQUIRE(impl.elem_delete(&id) == 0);
+			errno = 0;
+			REQUIRE(impl.elem_lookup(&id) == nullptr);
+			REQUIRE(errno == ENOENT);
+		}
+	};
+	std::vector<std::thread> threads;
+	for (unsigned t = 0; t < thread_count; ++t)
+		threads.emplace_back(worker, t);
+	for (auto &th : threads)
+		th.join();
+
+	// Every bucket must be empty again after the concurrent deletes.
+	for (uint32_t id = 0; id < max_entries; ++id) {
+		errno = 0;
+		REQUIRE(impl.elem_lookup(&id) == nullptr);
+		REQUIRE(errno == ENOENT);
+	}
+	SPDLOG_INFO("Concurrent stack trace test saw {} -EBUSY skips",
+		    busy_skips.load());
 }

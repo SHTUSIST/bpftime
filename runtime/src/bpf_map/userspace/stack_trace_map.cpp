@@ -1,178 +1,112 @@
-#include "bpf_map/map_common_def.hpp"
+/* SPDX-License-Identifier: MIT
+ *
+ * Copyright (c) 2022, eunomia-bpf org
+ * All rights reserved.
+ */
+#include "stack_trace_map.hpp"
 #include "spdlog/spdlog.h"
 #include <algorithm>
-#include <boost/container_hash/hash_fwd.hpp>
 #include <cerrno>
-#include <cstddef>
-#include <cstdint>
 #include <cstring>
-#include <functional>
 #include <stdexcept>
-
-#include "stack_trace_map.hpp"
 using namespace bpftime;
 
 stack_trace_map_impl::stack_trace_map_impl(
 	boost::interprocess::managed_shared_memory &memory, uint32_t key_size,
 	uint32_t value_size, uint32_t max_entries)
 	: max_entries(max_entries),
-	  data(max_entries, uint32_hasher(), std::equal_to<uint32_t>(),
-	       stack_trace_map::map_allocator(memory.get_segment_manager())),
-	  key_buf(value_size / 8, memory.get_segment_manager())
+	  max_stack_entries(value_size / sizeof(uint64_t)),
+	  bucket_stride(sizeof(bucket_hdr) +
+			max_stack_entries * sizeof(uint64_t)),
+	  buffer(memory.get_segment_manager())
 {
-	if (key_size != 4) {
-		SPDLOG_ERROR("Key size of stack trace map must be 4");
-		throw std::runtime_error(
-			"Key size of stack trace map must be 4");
-	}
-	if (value_size % 8 != 0) {
+	if (key_size != sizeof(uint32_t) ||
+	    value_size % sizeof(uint64_t) != 0 || max_entries == 0) {
 		SPDLOG_ERROR(
-			"value_size of stack_trace_map must be a multiple of 8, unexpected: {}",
-			value_size);
-		throw std::runtime_error("Invalid value_size");
+			"Invalid stack trace map key_size={} value_size={}",
+			key_size, value_size);
+		throw std::runtime_error("Invalid stack trace map dimensions");
 	}
-	max_stack_entries = value_size / 8;
+	// Sole SHM allocation: fixed zeroed buckets; later operations never
+	// touch the segment allocator.
+	buffer.resize(size_t(max_entries) * bucket_stride, 0);
 }
 
 void *stack_trace_map_impl::elem_lookup(const void *key)
 {
-	if (key == nullptr) {
-		errno = EINVAL;
-		SPDLOG_ERROR(
-			"You can't lookup a stack trace map with NULL key");
+	long index = checked_index(key);
+	if (index < 0)
 		return nullptr;
-	}
-	uint32_t index = *(int *)key;
-	SPDLOG_DEBUG("Performing stack trace lookup with key={}", index);
-
-	auto itr = this->data.find(index);
-	if (itr == data.end()) {
-		errno = ENOENT;
-		SPDLOG_DEBUG(
-			"Performing stack trace lookup with key={}, not found, ENOENT",
-			index);
-
-		return nullptr;
-	}
-	SPDLOG_DEBUG(
-		"Performing stack trace lookup with key={}, found, data size {}",
-		index, itr->second.size());
-
-	return itr->second.data();
+	if (__atomic_load_n(&bucket(index)->state, __ATOMIC_ACQUIRE) !=
+	    STATE_FILLED)
+		return errno = ENOENT, nullptr;
+	// Frames stay zero-padded beyond the recorded count.
+	return frame_area(index);
 }
 
-long stack_trace_map_impl::elem_update(const void *key, const void *value,
-				       uint64_t flags)
+// Stripe-held delete; value_out applies the kernel bpf_stackmap_extract
+// (delete=true) copy-and-zero-fill semantics when non-null.
+int stack_trace_map_impl::remove_locked(const void *key, void *value_out)
 {
-	SPDLOG_ERROR("You can't update a stack trace map");
-	return -ENOTSUP;
-}
-
-long stack_trace_map_impl::elem_delete(const void *key)
-{
-	if (key == nullptr) {
-		SPDLOG_ERROR(
-			"You can't lookup a stack trace map with NULL key");
-		errno = EINVAL;
+	long index = checked_index(key);
+	if (index < 0)
 		return -1;
+	robust_shm_lock_guard guard(stripes[index % LOCK_STRIPES],
+				   "stack_trace_map_delete");
+	if (!guard.owns_lock())
+		return errno = EBUSY, -1;
+	bucket_hdr *b = bucket(index);
+	if (__atomic_load_n(&b->state, __ATOMIC_ACQUIRE) != STATE_FILLED)
+		return errno = ENOENT, -1;
+	uint64_t *src = frame_area(index);
+	if (value_out) {
+		uint32_t count = std::min(b->count, max_stack_entries);
+		std::memcpy(value_out, src, count * sizeof(uint64_t));
+		std::memset(static_cast<uint8_t *>(value_out) +
+				    count * sizeof(uint64_t),
+			    0, (max_stack_entries - count) * sizeof(uint64_t));
 	}
-	uint32_t index = *(int *)key;
-	if (auto itr = data.find(index); itr != data.end()) {
-		data.erase(itr);
-	} else {
-		errno = ENOENT;
-		return -1;
-	}
-
+	__atomic_store_n(&b->state, STATE_FREE, __ATOMIC_RELEASE);
+	b->count = 0;
+	std::memset(src, 0, max_stack_entries * sizeof(uint64_t));
 	return 0;
 }
 
-// BPF_MAP_LOOKUP_AND_DELETE_ELEM on BPF_MAP_TYPE_STACK_TRACE. The kernel
-// (bpf_stackmap_extract with delete=true) copies the recorded frames and
-// zero-fills the rest of the value, so a shorter trace leaves the tail
-// clear rather than exposing whatever the caller's buffer held.
-int stack_trace_map_impl::lookup_and_delete(const void *key, void *value_out,
-					    bool from_syscall)
-{
-	if (key == nullptr) {
-		errno = EINVAL;
-		return -1;
-	}
-	uint32_t index = *(uint32_t *)key;
-	auto itr = data.find(index);
-	if (itr == data.end()) {
-		errno = ENOENT;
-		return -1;
-	}
-	const auto value_size = max_stack_entries * sizeof(uint64_t);
-	const auto trace_len =
-		std::min(itr->second.size(), size_t(max_stack_entries)) *
-		sizeof(uint64_t);
-	std::memcpy(value_out, itr->second.data(), trace_len);
-	std::memset((uint8_t *)value_out + trace_len, 0, value_size - trace_len);
-	data.erase(itr);
-	return 0;
-}
-
-int stack_trace_map_impl::map_get_next_key(const void *key, void *next_key)
-{
-	errno = ENOTSUP;
-	SPDLOG_ERROR("get_next_key is not supported by stack_trace_map");
-	return -1;
-}
-
-int stack_trace_map_impl::fill_stack_trace(const uint64_t *frames, size_t count,
-					   bool discard_old_one,
+int stack_trace_map_impl::fill_stack_trace(const uint64_t *frames,
+					   size_t count, bool discard_old_one,
 					   bool compare_only_by_hash) noexcept
-try {
-	auto to_put_hash = stack_trace_map::hash_stack_frames(frames, count) %
-			   this->max_entries;
-	auto itr = this->data.find(to_put_hash);
-	key_buf.resize(count);
-	if (count > 0)
-		std::copy(frames, frames + count, key_buf.begin());
-	SPDLOG_DEBUG("Filling stack trace, to_put_hash={}, stack_trace_size={}",
-		     to_put_hash, key_buf.size());
-	if (itr == this->data.end()) {
-		data.emplace(stack_trace_map::value_ty(to_put_hash, key_buf));
-		SPDLOG_DEBUG("Set new stack map entry");
-		return to_put_hash;
-	} else {
-		bool equals = compare_only_by_hash;
-		if (!compare_only_by_hash) {
-			SPDLOG_DEBUG("Checking equality by content..");
-			if (itr->second.size() == count) {
-				// Same size: compare every frame. The
-				// four-iterator overload stays bounded even
-				// if the size invariant were ever broken.
-				equals = std::equal(frames, frames + count,
-						    itr->second.begin(),
-						    itr->second.end());
-			} else {
-				equals = false;
-			}
-		} else {
-			SPDLOG_DEBUG("Checking equality by hash..");
-		}
-		SPDLOG_DEBUG("equals={}", equals);
-		if (equals) {
-			SPDLOG_DEBUG("Early return due to equals");
-			return to_put_hash;
-		}
-		// A different stack hashed into an occupied bucket. Match
-		// the kernel bpf_get_stackid() behavior: without
-		// BPF_F_REUSE_STACKID the lookup fails with -EEXIST; with
-		// the flag the existing entry is replaced and its id reused.
-		if (!discard_old_one) {
-			SPDLOG_DEBUG(
-				"Stack trace collision without BPF_F_REUSE_STACKID, returning -EEXIST");
+{
+	// No allocation here: every bucket is preallocated at map creation,
+	// so nothing on this path throws across the JIT frames.
+	uint32_t id = static_cast<uint32_t>(
+		stack_trace_map::hash_stack_frames(frames, count) %
+		max_entries);
+	// Hot helper path: trylock only; contention fails open with -EBUSY.
+	robust_shm_trylock_guard guard(stripes[id % LOCK_STRIPES]);
+	if (!guard.owns_lock())
+		return -EBUSY;
+	bucket_hdr *b = bucket(id);
+	uint64_t *dst = frame_area(id);
+	uint32_t n = static_cast<uint32_t>(
+		std::min(count, static_cast<size_t>(max_stack_entries)));
+	if (__atomic_load_n(&b->state, __ATOMIC_ACQUIRE) == STATE_FILLED) {
+		bool equals =
+			compare_only_by_hash ||
+			(b->count == n &&
+			 (n == 0 || std::equal(frames, frames + n, dst)));
+		if (equals)
+			return id;
+		// Kernel bpf_get_stackid(): no BPF_F_REUSE_STACKID on a
+		// collision means -EEXIST and the original entry is kept.
+		if (!discard_old_one)
 			return -EEXIST;
-		}
-		SPDLOG_DEBUG("Discarding existing stack trace entry..");
-		itr->second = key_buf;
-		SPDLOG_DEBUG("Got hash {}", to_put_hash);
-		return to_put_hash;
 	}
-} catch (...) {
-	return -ENOMEM;
+	__atomic_store_n(&b->state, STATE_FREE, __ATOMIC_RELEASE);
+	std::memset(dst, 0, max_stack_entries * sizeof(uint64_t));
+	for (uint32_t i = 0; i < n; ++i)
+		__atomic_store_n(dst + i, frames[i], __ATOMIC_RELAXED);
+	b->count = n;
+	// One release store publishes a fully written bucket.
+	__atomic_store_n(&b->state, STATE_FILLED, __ATOMIC_RELEASE);
+	return id;
 }
