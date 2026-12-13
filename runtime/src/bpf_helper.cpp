@@ -26,6 +26,7 @@
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/stat.h>
+#include <sys/mman.h>
 #endif
 #ifdef BPFTIME_BUILD_WITH_LIBBPF
 #include "bpf/bpf.h"
@@ -914,29 +915,39 @@ uint64_t bpftime_get_current_task(uint64_t, uint64_t, uint64_t, uint64_t,
 				  uint64_t) noexcept
 {
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
-	// Keep the per-thread task storage on the heap through a pthread key
-	// instead of a thread_local buffer. This library can be linked into a
-	// dlopen'ed module that carries initial-exec TLS; a multi-KB thread_local
-	// would land in its static TLS block and exhaust the limited static TLS
-	// surplus ("cannot allocate memory in static TLS block").
-	// Size and thread-pointer slot of the synthetic task_struct, from kernel
-	// BTF when available so programs that read the TLS base through
-	// task_struct (thread.fsbase / thread.uw.tp_value) see the real value.
+	// Keep the per-thread task storage behind a pthread key instead of a
+	// thread_local buffer: this library can be dlopen'ed with initial-exec
+	// TLS, where a multi-KB thread_local would exhaust the static TLS
+	// surplus ("cannot allocate memory in static TLS block"). Back the
+	// storage with an anonymous mmap rather than libc
+	// posix_memalign/malloc, since the helper may run from an uprobe on
+	// malloc while the allocator lock is held and self-deadlock. Anonymous
+	// pages arrive zero-filled; munmap releases them at thread exit. Size
+	// and the thread-pointer slot of the synthetic task_struct come from
+	// kernel BTF when available (thread.fsbase / thread.uw.tp_value).
+	struct errno_guard {
+		int saved = errno;
+		~errno_guard() { errno = saved; }
+	} preserve_errno;
 	static const auto &task_layout = resolve_task_layout();
 	static const size_t task_storage_size = task_layout.size;
 	static pthread_key_t task_key;
-	static const int task_key_status = pthread_key_create(&task_key, free);
+	static const int task_key_status = pthread_key_create(
+		&task_key, [](void *ptr) {
+			munmap(ptr, task_storage_size);
+		});
 	if (task_key_status != 0)
 		return 0;
 	uint8_t *task = static_cast<uint8_t *>(pthread_getspecific(task_key));
 	if (task == nullptr) {
-		void *raw = nullptr;
-		if (posix_memalign(&raw, 64, task_storage_size) != 0)
+		void *raw = mmap(nullptr, task_storage_size,
+				 PROT_READ | PROT_WRITE,
+				 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		if (raw == MAP_FAILED)
 			return 0;
 		task = static_cast<uint8_t *>(raw);
-		memset(task, 0, task_storage_size);
 		if (pthread_setspecific(task_key, task) != 0) {
-			free(task);
+			munmap(task, task_storage_size);
 			return 0;
 		}
 		bpftime_current_synthetic_task_base = task;

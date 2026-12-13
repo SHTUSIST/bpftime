@@ -1,7 +1,6 @@
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
 #include <bpf/btf.h>
 #include <bpf/libbpf.h>
-#include <malloc.h>
 #endif
 #include "bpftime_helper_group.hpp"
 #include "bpftime_config.hpp"
@@ -289,6 +288,39 @@ extern "C" struct btf *__wrap_btf__parse_raw(const char *path)
 	return task_test_no_btf ? nullptr : __real_btf__parse_raw(path);
 }
 
+// Track posix_memalign entries on this thread via -Wl,--wrap=posix_memalign.
+// Task storage is backed by an anonymous mmap, so bpftime_get_current_task()
+// must never enter posix_memalign.
+thread_local bool task_alloc_tracking = false;
+thread_local unsigned task_alloc_count = 0;
+
+extern "C" int __real_posix_memalign(void **memptr, size_t alignment,
+				     size_t size) noexcept;
+extern "C" int __wrap_posix_memalign(void **memptr, size_t alignment,
+				     size_t size) noexcept
+{
+	if (task_alloc_tracking)
+		++task_alloc_count;
+	return __real_posix_memalign(memptr, alignment, size);
+}
+
+static size_t expected_task_storage_size(bool no_btf)
+{
+	size_t expected = 64 * 1024;
+	if (no_btf)
+		return expected;
+	struct btf *btf = __real_btf__parse_raw("/sys/kernel/btf/vmlinux");
+	if (btf != nullptr && libbpf_get_error(btf) == 0) {
+		int id = btf__find_by_name_kind(btf, "task_struct",
+						 BTF_KIND_STRUCT);
+		int64_t size = id > 0 ? btf__resolve_size(btf, id) : -1;
+		if (size > 0)
+			expected = static_cast<size_t>(size);
+		btf__free(btf);
+	}
+	return expected;
+}
+
 TEST_CASE("Task storage covers host BTF and the no-BTF fallback")
 {
 	bool no_btf = false;
@@ -297,24 +329,22 @@ TEST_CASE("Task storage covers host BTF and the no-BTF fallback")
 	pid_t child = fork();
 	REQUIRE(child >= 0);
 	if (child == 0) {
-		size_t expected = 64 * 1024;
-		if (!no_btf) {
-			struct btf *btf = __real_btf__parse_raw("/sys/kernel/btf/vmlinux");
-			if (btf != nullptr && libbpf_get_error(btf) == 0) {
-				int id = btf__find_by_name_kind(btf, "task_struct", BTF_KIND_STRUCT);
-				int64_t size = id > 0 ? btf__resolve_size(btf, id) : -1;
-				if (size > 0)
-					expected = size;
-				btf__free(btf);
-			}
-		}
+		const size_t expected = expected_task_storage_size(no_btf);
 		task_test_no_btf = no_btf;
 		const size_t offset = expected - sizeof(void *);
 		const std::string text = std::to_string(offset);
 		setenv("BPFTIME_SYSTEM_ANALYSIS_TPBASE_OFFSET", text.c_str(), 1);
 		bpftime::reload_agent_bootstrap_config_from_env();
-		auto *task = reinterpret_cast<uint8_t *>(bpftime_get_current_task(0, 0, 0, 0, 0));
-		if (task == nullptr || malloc_usable_size(task) < expected ||
+		// Anonymous mmap is page aligned, so the 64-byte alignment
+		// requirement still holds; errno must survive the helper.
+		errno = EBUSY;
+		task_alloc_tracking = true;
+		auto *task = reinterpret_cast<uint8_t *>(
+			bpftime_get_current_task(0, 0, 0, 0, 0));
+		const int observed_errno = errno;
+		task_alloc_tracking = false;
+		if (task == nullptr || task_alloc_count != 0 ||
+		    observed_errno != EBUSY ||
 		    reinterpret_cast<uintptr_t>(task) % 64 != 0)
 			_exit(1);
 		void *observed = nullptr;
@@ -325,15 +355,18 @@ TEST_CASE("Task storage covers host BTF and the no-BTF fallback")
 		// 4 KiB buffer, while earlier identity fields carry live values.
 		if (task[offset - 1] != 0)
 			_exit(3);
-		if (task != reinterpret_cast<uint8_t *>(bpftime_get_current_task(0, 0, 0, 0, 0)))
+		if (task != reinterpret_cast<uint8_t *>(
+			    bpftime_get_current_task(0, 0, 0, 0, 0)))
 			_exit(4);
 		bool separate = false;
 		std::thread worker([&] {
-			auto *other = reinterpret_cast<uint8_t *>(bpftime_get_current_task(0, 0, 0, 0, 0));
+			auto *other = reinterpret_cast<uint8_t *>(
+				bpftime_get_current_task(0, 0, 0, 0, 0));
 			void *tp = nullptr;
-			if (other && malloc_usable_size(other) >= expected)
+			if (other != nullptr)
 				memcpy(&tp, other + offset, sizeof(tp));
-			separate = other != task && tp == __builtin_thread_pointer();
+			separate = other != task &&
+				   tp == __builtin_thread_pointer();
 		});
 		worker.join();
 		_exit(separate ? 0 : 5);
@@ -352,16 +385,17 @@ TEST_CASE("Task thread-pointer slot comes from host BTF without configuration")
 	pid_t child = fork();
 	REQUIRE(child >= 0);
 	if (child == 0) {
+		const size_t expected = expected_task_storage_size(no_btf);
 		task_test_no_btf = no_btf;
 		unsetenv("BPFTIME_SYSTEM_ANALYSIS_TPBASE_OFFSET");
-		auto *task = reinterpret_cast<uint8_t *>(bpftime_get_current_task(0, 0, 0, 0, 0));
+		auto *task = reinterpret_cast<uint8_t *>(
+			bpftime_get_current_task(0, 0, 0, 0, 0));
 		if (task == nullptr)
 			_exit(1);
-		const size_t size = malloc_usable_size(task);
 		void *const tp = __builtin_thread_pointer();
 		int slots = 0;
 		size_t slot_offset = SIZE_MAX;
-		for (size_t i = 0; i + sizeof(tp) <= size;
+		for (size_t i = 0; i + sizeof(tp) <= expected;
 		     i += sizeof(tp)) {
 			void *value = nullptr;
 			memcpy(&value, task + i, sizeof(value));
@@ -374,8 +408,7 @@ TEST_CASE("Task thread-pointer slot comes from host BTF without configuration")
 		// fixed fallback slot holds the thread pointer, always at the
 		// exported offset.
 		_exit(slots == 1 &&
-			      slot_offset == (size_t)
-					      bpftime_get_current_task_tpbase_offset()
+			      slot_offset == (size_t)bpftime_get_current_task_tpbase_offset()
 		      ? 0
 		      : 2);
 	}
@@ -445,6 +478,45 @@ TEST_CASE("Task identity fields match the cached helper across threads and fork"
 				      (from_task() >> 32) != (parent >> 32) ?
 			      0 :
 			      1);
+	int status = 0;
+	REQUIRE(waitpid(child, &status, 0) == child);
+	REQUIRE(WIFEXITED(status));
+	REQUIRE(WEXITSTATUS(status) == 0);
+}
+
+TEST_CASE("bpf_get_current_task preserves errno and avoids libc allocators across threads",
+	  "[helpers][task][reentry]")
+{
+	pid_t child = fork();
+	REQUIRE(child >= 0);
+	if (child == 0) {
+		task_test_no_btf = true;
+		std::atomic<unsigned> failures{0};
+		std::vector<std::thread> threads;
+		for (int t = 0; t < 4; ++t) {
+			threads.emplace_back([&failures, t] {
+				task_alloc_tracking = true;
+				errno = ENOENT + static_cast<int>(t);
+				auto *task = reinterpret_cast<uint8_t *>(
+					bpftime_get_current_task(0, 0, 0, 0, 0));
+				const int observed_errno = errno;
+				task_alloc_tracking = false;
+				if (task == nullptr || task_alloc_count != 0 ||
+				    observed_errno != ENOENT + t)
+					failures.fetch_add(1);
+				// The cached second call stays allocator-free
+				// and returns the same per-thread storage.
+				if (bpftime_get_current_task(0, 0, 0, 0, 0) !=
+					    reinterpret_cast<uint64_t>(
+						    reinterpret_cast<uintptr_t>(task)) ||
+				    task_alloc_count != 0)
+					failures.fetch_add(1);
+			});
+		}
+		for (auto &worker : threads)
+			worker.join();
+		_exit(failures.load() == 0 ? 0 : 1);
+	}
 	int status = 0;
 	REQUIRE(waitpid(child, &status, 0) == child);
 	REQUIRE(WIFEXITED(status));
