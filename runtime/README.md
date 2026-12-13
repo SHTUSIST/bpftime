@@ -275,12 +275,14 @@ failure.
 per-thread userspace allocation, not a kernel task snapshot. The first call
 reads the host BTF at `/sys/kernel/btf/vmlinux` to size it for `task_struct`;
 without usable BTF, it reserves 64 KiB per calling thread, several times the
-size of current kernel task structures. The storage is an anonymous private
-mmap (released with `munmap` at thread exit), never a libc
-`malloc`/`posix_memalign` allocation: the helper can run from an uprobe on
-`malloc` while the allocator lock is held, so entering the allocator could
-self-deadlock. The one-time BTF read and mmap can add latency to the first
-helper call, and host `errno` is preserved across it.
+size of current kernel task structures. The per-thread storage uses an anonymous private `mmap` (released with `munmap`
+at thread exit) rather than a multi-KiB static `thread_local` (which can exhaust
+static TLS) or `posix_memalign` (which re-enters the host allocator). Note that
+one-time process-wide layout resolution (`resolve_task_layout()` ->
+`btf__parse_raw`) still parses host BTF on first use, and `pthread_setspecific`
+may allocate its key table in glibc; the anonymous mapping removes only the
+per-thread `posix_memalign` allocation itself. Host `errno` is preserved across
+the helper call.
 `BPFTIME_SYSTEM_ANALYSIS_TPBASE_OFFSET` optionally writes the userspace thread
 pointer at a byte offset, provided the whole pointer fits in that storage.
 `bpf_seq_write` is registered but returns `-EOPNOTSUPP` in userspace.
