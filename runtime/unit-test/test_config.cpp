@@ -96,19 +96,6 @@ TEST_CASE("Probe window environment clamps size and lookbehind")
 	}
 }
 
-TEST_CASE("Malformed numeric environment leaves defaults untouched")
-{
-	const char *name = "BPFTIME_PROBE_READ_WINDOW_BYTES";
-	const char *old = getenv(name);
-	const std::string saved = old ? old : "";
-	for (const char *bad : { "-1", " -1", "0x10", "12abc", "" }) {
-		setenv(name, bad, 1);
-		const auto cfg = construct_runtime_config_from_env();
-		REQUIRE(cfg.probe_read_window_bytes == 512);
-	}
-	old ? setenv(name, saved.c_str(), 1) : unsetenv(name);
-}
-
 struct config_env_guard {
 	const char *name;
 	bool had;

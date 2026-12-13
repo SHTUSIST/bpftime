@@ -280,8 +280,7 @@ mmap (released with `munmap` at thread exit), never a libc
 `malloc`/`posix_memalign` allocation: the helper can run from an uprobe on
 `malloc` while the allocator lock is held, so entering the allocator could
 self-deadlock. The one-time BTF read and mmap can add latency to the first
-helper call, and host `errno` is preserved across it. Storage is released at
-thread exit.
+helper call, and host `errno` is preserved across it.
 `BPFTIME_SYSTEM_ANALYSIS_TPBASE_OFFSET` optionally writes the userspace thread
 pointer at a byte offset, provided the whole pointer fits in that storage.
 `bpf_seq_write` is registered but returns `-EOPNOTSUPP` in userspace.

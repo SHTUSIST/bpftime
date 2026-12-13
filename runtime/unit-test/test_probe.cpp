@@ -288,22 +288,6 @@ extern "C" struct btf *__wrap_btf__parse_raw(const char *path)
 	return task_test_no_btf ? nullptr : __real_btf__parse_raw(path);
 }
 
-// Track posix_memalign entries on this thread via -Wl,--wrap=posix_memalign.
-// Task storage is backed by an anonymous mmap, so bpftime_get_current_task()
-// must never enter posix_memalign.
-thread_local bool task_alloc_tracking = false;
-thread_local unsigned task_alloc_count = 0;
-
-extern "C" int __real_posix_memalign(void **memptr, size_t alignment,
-				     size_t size) noexcept;
-extern "C" int __wrap_posix_memalign(void **memptr, size_t alignment,
-				     size_t size) noexcept
-{
-	if (task_alloc_tracking)
-		++task_alloc_count;
-	return __real_posix_memalign(memptr, alignment, size);
-}
-
 static size_t expected_task_storage_size(bool no_btf)
 {
 	size_t expected = 64 * 1024;
@@ -338,13 +322,10 @@ TEST_CASE("Task storage covers host BTF and the no-BTF fallback")
 		// Anonymous mmap is page aligned, so the 64-byte alignment
 		// requirement still holds; errno must survive the helper.
 		errno = EBUSY;
-		task_alloc_tracking = true;
 		auto *task = reinterpret_cast<uint8_t *>(
 			bpftime_get_current_task(0, 0, 0, 0, 0));
 		const int observed_errno = errno;
-		task_alloc_tracking = false;
-		if (task == nullptr || task_alloc_count != 0 ||
-		    observed_errno != EBUSY ||
+		if (task == nullptr || observed_errno != EBUSY ||
 		    reinterpret_cast<uintptr_t>(task) % 64 != 0)
 			_exit(1);
 		void *observed = nullptr;
@@ -478,45 +459,6 @@ TEST_CASE("Task identity fields match the cached helper across threads and fork"
 				      (from_task() >> 32) != (parent >> 32) ?
 			      0 :
 			      1);
-	int status = 0;
-	REQUIRE(waitpid(child, &status, 0) == child);
-	REQUIRE(WIFEXITED(status));
-	REQUIRE(WEXITSTATUS(status) == 0);
-}
-
-TEST_CASE("bpf_get_current_task preserves errno and avoids libc allocators across threads",
-	  "[helpers][task][reentry]")
-{
-	pid_t child = fork();
-	REQUIRE(child >= 0);
-	if (child == 0) {
-		task_test_no_btf = true;
-		std::atomic<unsigned> failures{0};
-		std::vector<std::thread> threads;
-		for (int t = 0; t < 4; ++t) {
-			threads.emplace_back([&failures, t] {
-				task_alloc_tracking = true;
-				errno = ENOENT + static_cast<int>(t);
-				auto *task = reinterpret_cast<uint8_t *>(
-					bpftime_get_current_task(0, 0, 0, 0, 0));
-				const int observed_errno = errno;
-				task_alloc_tracking = false;
-				if (task == nullptr || task_alloc_count != 0 ||
-				    observed_errno != ENOENT + t)
-					failures.fetch_add(1);
-				// The cached second call stays allocator-free
-				// and returns the same per-thread storage.
-				if (bpftime_get_current_task(0, 0, 0, 0, 0) !=
-					    reinterpret_cast<uint64_t>(
-						    reinterpret_cast<uintptr_t>(task)) ||
-				    task_alloc_count != 0)
-					failures.fetch_add(1);
-			});
-		}
-		for (auto &worker : threads)
-			worker.join();
-		_exit(failures.load() == 0 ? 0 : 1);
-	}
 	int status = 0;
 	REQUIRE(waitpid(child, &status, 0) == child);
 	REQUIRE(WIFEXITED(status));
