@@ -2148,20 +2148,10 @@ int64_t bpftime_get_stackid(uint64_t ctx_raw, uint64_t map_raw, uint64_t flags,
 	shm_write_window_guard shm_window;
 	if (!shm_holder.global_shared_memory.is_stack_trace_map_fd(real_map_fd))
 		return errno = saved_errno, -EINVAL;
-	auto &map_handler = std::get<bpf_map_handler>(
-		shm_holder.global_shared_memory.get_handler(real_map_fd));
-
 	auto impl = shm_holder.global_shared_memory.try_get_stack_trace_impl(
 		real_map_fd);
 	if (!impl.has_value() || *impl == nullptr)
 		return errno = saved_errno, -EINVAL;
-	// Self-managed per-bucket stripes: skip the global map_lock so a dead
-	// writer cannot poison the table and unrelated buckets run in parallel.
-	if constexpr (stack_trace_map_impl::should_lock) {
-		robust_shm_trylock_guard guard(map_handler.get_map_lock());
-		if (!guard.owns_lock())
-			return errno = saved_errno, -EBUSY;
-	}
 	int ret = (*impl)->fill_stack_trace(frames, frame_count,
 					    flags & BPF_F_REUSE_STACKID,
 					    flags & BPF_F_FAST_STACK_CMP);

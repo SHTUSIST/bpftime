@@ -457,7 +457,10 @@ long bpf_map_handler::map_delete_elem(const void *key, bool from_syscall) const
 					if constexpr (is_fixed_hash_v<impl_t> ||
 						      std::is_same_v<
 							      impl_t,
-							      lpm_trie_map_impl>) {
+							      lpm_trie_map_impl> ||
+						      std::is_same_v<
+							      impl_t,
+							      stack_trace_map_impl>) {
 						return impl->elem_delete(
 							key, from_syscall);
 					} else if constexpr (

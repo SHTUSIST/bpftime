@@ -7,6 +7,9 @@
 #include <atomic>
 #include <barrier>
 #include <cerrno>
+#include <csignal>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -333,3 +336,116 @@ TEST_CASE("Test stack trace map 6: concurrent fill, lookup and delete")
 	SPDLOG_INFO("Concurrent stack trace test saw {} -EBUSY skips",
 		    busy_skips.load());
 }
+
+TEST_CASE("Test stack trace map 7: same-bucket reuse, lookup and non-blocking delete")
+{
+	constexpr uint32_t max_entries = 64;
+	constexpr uint32_t max_frames = 8;
+	shm_remove remover(SHM_NAME);
+	managed_shared_memory mem(create_only, SHM_NAME, 20 << 20);
+	stack_trace_map_impl impl(mem, 4, max_frames * sizeof(uint64_t),
+				  max_entries);
+
+	std::vector<uint64_t> stk1, stk2;
+	REQUIRE(find_colliding_stacks(max_entries, 4, 4, stk1, stk2, 0x4242));
+	uint32_t target_id = static_cast<uint32_t>(
+		stack_trace_map::hash_stack_frames(stk1.data(), stk1.size()) %
+		max_entries);
+	REQUIRE(impl.fill_stack_trace(stk1.data(), stk1.size(), true, false) ==
+		static_cast<int>(target_id));
+
+	std::atomic<bool> stop(false);
+	std::atomic<unsigned> busy_helper_deletes(0);
+	std::thread writer([&]() {
+		for (int i = 0; i < 4000; ++i) {
+			const auto &stk = (i & 1) ? stk1 : stk2;
+			int ret = impl.fill_stack_trace(stk.data(), stk.size(),
+							true, false);
+			REQUIRE((ret == static_cast<int>(target_id) ||
+				 ret == -EBUSY));
+		}
+		stop.store(true, std::memory_order_release);
+	});
+	std::thread reader([&]() {
+		while (!stop.load(std::memory_order_acquire)) {
+			auto *ptr = static_cast<uint64_t *>(
+				impl.elem_lookup(&target_id));
+			if (ptr != nullptr) {
+				// Unused trailing slots stay zeroed.
+				REQUIRE(ptr[max_frames - 1] == 0);
+			}
+		}
+	});
+	std::thread helper_deleter([&]() {
+		while (!stop.load(std::memory_order_acquire)) {
+			long ret = impl.elem_delete(&target_id, false);
+			if (ret == -EBUSY)
+				busy_helper_deletes.fetch_add(1);
+			else
+				REQUIRE((ret == 0 ||
+					 (ret == -1 && errno == ENOENT)));
+		}
+	});
+	writer.join();
+	reader.join();
+	helper_deleter.join();
+
+	// Bucket remains clean and reusable after heavy same-bucket contention.
+	REQUIRE(impl.fill_stack_trace(stk2.data(), stk2.size(), true, false) ==
+		static_cast<int>(target_id));
+	auto *final_ptr = static_cast<uint64_t *>(impl.elem_lookup(&target_id));
+	REQUIRE(final_ptr != nullptr);
+	REQUIRE(std::equal(stk2.begin(), stk2.end(), final_ptr));
+	SPDLOG_INFO("Same-bucket helper delete saw {} -EBUSY skips",
+		    busy_helper_deletes.load());
+}
+
+#if defined(__linux__)
+TEST_CASE("Test stack trace map 8: cross-process SIGKILL recovers stripe lock")
+{
+	constexpr uint32_t max_entries = 64;
+	constexpr uint32_t max_frames = 8;
+	const char *shm_name = "test_stack_trace_map_sigkill_shm";
+	shm_remove remover(shm_name);
+	managed_shared_memory mem(create_only, shm_name, 20 << 20);
+	auto *impl = mem.construct<stack_trace_map_impl>("stack_map")(
+		mem, 4, max_frames * sizeof(uint64_t), max_entries);
+
+	std::vector<uint64_t> stk1, stk2;
+	REQUIRE(find_colliding_stacks(max_entries, 4, 4, stk1, stk2, 0x7777));
+	uint32_t target_id = static_cast<uint32_t>(
+		stack_trace_map::hash_stack_frames(stk1.data(), stk1.size()) %
+		max_entries);
+
+	// Repeatedly kill a child hammering the same stripe; parent must always
+	// recover and complete syscall delete + refill without deadlocking.
+	for (int round = 0; round < 5; ++round) {
+		pid_t pid = fork();
+		REQUIRE(pid >= 0);
+		if (pid == 0) {
+			managed_shared_memory child_mem(open_only, shm_name);
+			auto *child_impl =
+				child_mem.find<stack_trace_map_impl>(
+					"stack_map").first;
+			for (;;) {
+				child_impl->fill_stack_trace(
+					stk1.data(), stk1.size(), true, false);
+				child_impl->fill_stack_trace(
+					stk2.data(), stk2.size(), true, false);
+			}
+			_exit(0);
+		}
+		usleep(2000);
+		REQUIRE(kill(pid, SIGKILL) == 0);
+		int status = 0;
+		REQUIRE(waitpid(pid, &status, 0) == pid);
+		REQUIRE(WIFSIGNALED(status));
+
+		// Parent must never deadlock on either fill or delete.
+		int ret = impl->fill_stack_trace(stk1.data(), stk1.size(), true,
+						 false);
+		REQUIRE(ret == static_cast<int>(target_id));
+		REQUIRE(impl->elem_delete(&target_id, true) == 0);
+	}
+}
+#endif

@@ -51,7 +51,7 @@ class stack_trace_map_impl {
 		uint32_t index = *static_cast<const uint32_t *>(key);
 		return index < max_entries ? index : (errno = ENOENT, -1);
 	}
-	int remove_locked(const void *key, void *value_out);
+	int remove_locked(const void *key, void *value_out, bool from_syscall);
     public:
 	// Per-bucket stripes replace the handler's global map_lock.
 	static constexpr bool should_lock = false;
@@ -64,10 +64,14 @@ class stack_trace_map_impl {
 		SPDLOG_ERROR("You can't update a stack trace map");
 		return -ENOTSUP;
 	}
-	long elem_delete(const void *key) { return remove_locked(key, nullptr); }
-	int lookup_and_delete(const void *key, void *value_out, bool = false)
+	long elem_delete(const void *key, bool from_syscall = true)
 	{
-		return remove_locked(key, value_out);
+		return remove_locked(key, nullptr, from_syscall);
+	}
+	int lookup_and_delete(const void *key, void *value_out,
+			      bool from_syscall = false)
+	{
+		return remove_locked(key, value_out, from_syscall);
 	}
 	int map_get_next_key(const void *, void *)
 	{

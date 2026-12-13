@@ -46,30 +46,40 @@ void *stack_trace_map_impl::elem_lookup(const void *key)
 
 // Stripe-held delete; value_out applies the kernel bpf_stackmap_extract
 // (delete=true) copy-and-zero-fill semantics when non-null.
-int stack_trace_map_impl::remove_locked(const void *key, void *value_out)
+int stack_trace_map_impl::remove_locked(const void *key, void *value_out,
+					bool from_syscall)
 {
 	long index = checked_index(key);
 	if (index < 0)
 		return -1;
-	robust_shm_lock_guard guard(stripes[index % LOCK_STRIPES],
-				   "stack_trace_map_delete");
-	if (!guard.owns_lock())
-		return errno = EBUSY, -1;
-	bucket_hdr *b = bucket(index);
-	if (__atomic_load_n(&b->state, __ATOMIC_ACQUIRE) != STATE_FILLED)
-		return errno = ENOENT, -1;
-	uint64_t *src = frame_area(index);
-	if (value_out) {
-		uint32_t count = std::min(b->count, max_stack_entries);
-		std::memcpy(value_out, src, count * sizeof(uint64_t));
-		std::memset(static_cast<uint8_t *>(value_out) +
-				    count * sizeof(uint64_t),
-			    0, (max_stack_entries - count) * sizeof(uint64_t));
-	}
-	__atomic_store_n(&b->state, STATE_FREE, __ATOMIC_RELEASE);
-	b->count = 0;
-	std::memset(src, 0, max_stack_entries * sizeof(uint64_t));
-	return 0;
+	return with_robust_shm_lock(
+		true, from_syscall, stripes[index % LOCK_STRIPES],
+		[&]() -> int {
+			bucket_hdr *b = bucket(index);
+			if (__atomic_load_n(&b->state, __ATOMIC_ACQUIRE) !=
+			    STATE_FILLED)
+				return errno = ENOENT, -1;
+			uint64_t *src = frame_area(index);
+			if (value_out) {
+				uint32_t count =
+					std::min(b->count, max_stack_entries);
+				std::memcpy(value_out, src,
+					    count * sizeof(uint64_t));
+				std::memset(
+					static_cast<uint8_t *>(value_out) +
+						count * sizeof(uint64_t),
+					0,
+					(max_stack_entries - count) *
+						sizeof(uint64_t));
+			}
+			__atomic_store_n(&b->state, STATE_FREE,
+					 __ATOMIC_RELEASE);
+			b->count = 0;
+			std::memset(src, 0,
+				    max_stack_entries * sizeof(uint64_t));
+			return 0;
+		},
+		"stack_trace_map_delete");
 }
 
 int stack_trace_map_impl::fill_stack_trace(const uint64_t *frames,
