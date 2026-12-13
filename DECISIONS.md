@@ -196,6 +196,12 @@ the maintainer verbatim; changing a decision means adding a new entry.
 - **2026-12-14: a new environment variable needs a maintainer's agreement** ([#1187](https://github.com/eunomia-bpf/bpftime/pull/1187#issuecomment-7716670663)).
 
   > 另外要写进去一条规则, 新增新的环境变量也需要同意
+  > 你抓到了一个非常关键的架构历史债——software_perf_event_data 目前在 master 上确实违反了热路径“零动态 Boost SHM 分配”原则：还有没有类似的问题, 需要一并修掉的
+  >
+  > 先把复杂度降低? 让并行的 omp 去做?
+  >
+  > 4 个净降复杂度 / 消 Four-Zeros 债的 Ready PR 这些必须是净减少代码
+
 
   Restates the 2026-11-26 rule below for environment variables; `usage.md`
   lists every `BPFTIME_*` variable the runtime reads.
