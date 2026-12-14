@@ -147,9 +147,9 @@ visit_map_impl(bpf_map_type type, GetPtr &&get_ptr, Fn &&fn,
 	case bpf_map_type::BPF_MAP_TYPE_KERNEL_USER_PERF_EVENT_ARRAY:
 		return fn(static_cast<perf_event_array_kernel_user_impl *>(
 			get_ptr()));
+#endif
 	case bpf_map_type::BPF_MAP_TYPE_PROG_ARRAY:
 		return fn(static_cast<prog_array_map_impl *>(get_ptr()));
-#endif
 #if defined(BPFTIME_ENABLE_CUDA_ATTACH)
 	case bpf_map_type::BPF_MAP_TYPE_GPU_HASH_MAP:
 		return fn(static_cast<nv_gpu_shared_hash_map_impl *>(get_ptr()));
@@ -646,6 +646,7 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 		return make_impl.template operator()<perf_event_array_kernel_user_impl>(
 			memory, 4, 4, sysconf(_SC_NPROCESSORS_ONLN),
 			attr.kernel_bpf_map_id);
+#endif
 	case bpf_map_type::BPF_MAP_TYPE_PROG_ARRAY:
 		if (key_size != 4 || value_size != 4)
 			return -EINVAL;
@@ -654,7 +655,6 @@ int bpf_map_handler::map_init(managed_shared_memory &memory)
 	case bpf_map_type::BPF_MAP_TYPE_STACK_TRACE:
 		return make_impl.template operator()<stack_trace_map_impl>(
 			memory, key_size, value_size, max_entries);
-#endif
 	case bpf_map_type::BPF_MAP_TYPE_ARRAY_OF_MAPS:
 		// inner fd is stored as a uint32; reject mismatched value_size so
 		// the syscall memcpy path can never over-read/truncate (M13 follow-up).
