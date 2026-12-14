@@ -134,6 +134,12 @@ the maintainer verbatim; changing a decision means adding a new entry.
   Restates the 2026-11-26 rule below for environment variables; `usage.md`
   lists every `BPFTIME_*` variable the runtime reads.
 
+- **2026-12-13: one-time per-thread anonymous `mmap`/`munmap` exemption for `bpftime_get_current_task` (BPF helper 35)** ([#1133](https://github.com/eunomia-bpf/bpftime/pull/1133), [maintainer confirmation](https://github.com/eunomia-bpf/bpftime/pull/1133#issuecomment-7683695717)).
+
+  > 1133 选 b
+
+  Under the 2026-11-26 Four Zeros hot-path rule, permits `bpftime_get_current_task` to allocate its per-thread synthetic `task_struct` backing storage once per thread via `mmap(MAP_PRIVATE | MAP_ANONYMOUS)` instead of `posix_memalign`, and release it via `munmap` on `pthread_setspecific` failure or thread exit in the `pthread_key` destructor. Subsequent warm calls on the same thread remain syscall-free (`pthread_getspecific`), and `errno` is preserved across the helper.
+
 - **2026-12-13: unify `LRU_HASH` onto preallocated fixed-slot `bpftime_hash_map` stripes and drop dynamic Boost `lru_var_hash_map`** ([#1136](https://github.com/eunomia-bpf/bpftime/pull/1136), confirmed in [this comment](https://github.com/eunomia-bpf/bpftime/pull/1136#issuecomment-7682613998); moves `LRU_HASH` off the L2 `bpf_map_handler::map_lock` onto the `bpftime_hash_map` L1 recover-and-continue write stripes approved in #1020).
 
   > 我们现在还有啥 PR 能处理? 有啥是不是过度设计导致的一堆问题? 运行时开关是不是太多了? 还有啥残留的? 比如说 6? 能不能都并行开 MR 解决?

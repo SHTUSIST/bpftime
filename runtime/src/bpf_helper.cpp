@@ -919,12 +919,12 @@ uint64_t bpftime_get_current_task(uint64_t, uint64_t, uint64_t, uint64_t,
 	// thread_local buffer: this library can be dlopen'ed with initial-exec
 	// TLS, where a multi-KB thread_local would exhaust the static TLS
 	// surplus ("cannot allocate memory in static TLS block"). Back the
-	// storage with an anonymous mmap rather than libc
-	// posix_memalign/malloc, since the helper may run from an uprobe on
-	// malloc while the allocator lock is held and self-deadlock. Anonymous
-	// pages arrive zero-filled; munmap releases them at thread exit. Size
-	// and the thread-pointer slot of the synthetic task_struct come from
-	// kernel BTF when available (thread.fsbase / thread.uw.tp_value).
+	// storage with an anonymous mmap instead of a per-thread
+	// posix_memalign; layout resolution and pthread_setspecific may still
+	// allocate once. Anonymous pages arrive zero-filled; munmap releases
+	// them at thread exit. Size and the thread-pointer slot of the
+	// synthetic task_struct come from kernel BTF when available
+	// (thread.fsbase / thread.uw.tp_value).
 	struct errno_guard {
 		int saved = errno;
 		~errno_guard() { errno = saved; }
@@ -969,9 +969,7 @@ uint64_t bpftime_get_current_task(uint64_t, uint64_t, uint64_t, uint64_t,
 	// identity. Refresh copied fields after fork as well as on ordinary
 	// helper calls.
 	if (task_layout.pid >= 0 || task_layout.tgid >= 0) {
-		int saved_errno = errno;
 		uint64_t identity = bpftime_get_current_pid_tgid(0, 0, 0, 0, 0);
-		errno = saved_errno;
 		uint32_t pid = identity, tgid = identity >> 32;
 		if (task_layout.pid >= 0)
 			memcpy(task + task_layout.pid, &pid, sizeof(pid));
