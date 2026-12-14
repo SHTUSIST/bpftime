@@ -18,6 +18,7 @@ summary (also appended to $GITHUB_STEP_SUMMARY) and a JSON file with one
 entry per test.
 """
 import argparse
+import contextlib
 import ctypes
 import glob
 import json
@@ -252,10 +253,9 @@ def main():
             except subprocess.TimeoutExpired:
                 out, status = "", "timeout"
             finally:
-                try:
+                # A missing segment means the child never created one.
+                with contextlib.suppress(FileNotFoundError):
                     os.remove("/dev/shm/" + shm)
-                except FileNotFoundError:
-                    pass
             try:
                 entry = json.loads(out)
             except ValueError:
