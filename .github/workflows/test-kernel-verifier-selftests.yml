@@ -44,7 +44,7 @@ jobs:
       - name: Build the syscall server
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DBPFTIME_LLVM_JIT=NO -DBUILD_BPFTIME_DAEMON=OFF
+            -DBPFTIME_LLVM_JIT=NO
           cmake --build build --target bpftime-syscall-server
       - name: Fetch the kernel selftests
         run: |
