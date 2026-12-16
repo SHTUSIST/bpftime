@@ -166,8 +166,7 @@ TEST_CASE("stack_trace_map allocates only at creation, never in fill_stack_trace
 	shm_segment_cleaner cleaner{ name };
 	shared_memory_object::remove(name.c_str());
 	managed_shared_memory seg(create_only, name.c_str(), 128 * 1024);
-	// The buckets are preallocated, so a segment too small for them fails
-	// at map creation instead of inside the helper.
+	// A segment too small for the preallocated buckets fails at creation.
 	REQUIRE_THROWS(seg.construct<stack_trace_map_impl>("big")(
 		seg, sizeof(uint32_t), 4096 * sizeof(uint64_t), 4096));
 	auto *st = seg.construct<stack_trace_map_impl>("st")(
