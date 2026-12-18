@@ -999,7 +999,9 @@ dlopen(const char *filename, int flags)
 		real_dlopen_cache.store(real_dlopen, std::memory_order_release);
 	}
 	const pid_t init_pid = agent_init_pid.load(std::memory_order_acquire);
-	if (init_pid == 0 || getpid() != init_pid)
+	if (init_pid == 0 ||
+	    !global_ctx_constructed.load(std::memory_order_acquire) ||
+	    !ctx_holder.ctx.has_pending_uprobes() || getpid() != init_pid)
 		return real_dlopen(filename, flags);
 	const int depth_before = agent_loader_reentry_depth;
 	agent_loader_scope loader_scope;
@@ -1008,15 +1010,13 @@ dlopen(const char *filename, int flags)
 	if (handle && filename && !(flags & RTLD_NOLOAD) && depth_before == 0 &&
 	    getpid() == init_pid &&
 	    __atomic_load_n(&initialized, __ATOMIC_ACQUIRE) == AGENT_READY &&
-	    global_ctx_constructed.load(std::memory_order_acquire)) {
+	    ctx_holder.ctx.has_pending_uprobes()) {
 		try {
 			std::unique_lock<std::mutex> lock(detach_mutex,
 							  std::try_to_lock);
 			if (lock.owns_lock() && agent_session_attached) {
 				attach_callback_suppression_scope suppress;
-				(void)ctx_holder.ctx
-					.attach_uninstantiated_handlers(
-						bpftime_get_runtime_config());
+				(void)ctx_holder.ctx.attach_pending_uprobes();
 			}
 		} catch (...) {
 		}

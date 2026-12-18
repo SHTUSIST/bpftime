@@ -133,7 +133,8 @@ int create_array_map(int fd, const char *name)
 				       .max_ents = 1 });
 }
 
-void create_uprobe_link(int prog_fd, const char *lib_path, uint64_t offset)
+std::pair<int, int> create_uprobe_link(int prog_fd, const char *lib_path,
+				       uint64_t offset)
 {
 	int perf_fd =
 		bpftime_uprobe_create(-1, -1, lib_path, offset, false, 0);
@@ -142,7 +143,9 @@ void create_uprobe_link(int prog_fd, const char *lib_path, uint64_t offset)
 	args.prog_fd = prog_fd;
 	args.target_fd = static_cast<uint32_t>(perf_fd);
 	args.attach_type = BPFTIME_BPF_PERF_EVENT_ATTACH_TYPE;
-	REQUIRE(bpftime_link_create(-1, &args) >= 0);
+	int link_fd = bpftime_link_create(-1, &args);
+	REQUIRE(link_fd >= 0);
+	return { perf_fd, link_fd };
 }
 
 uint64_t read_map_value(int fd)
@@ -233,8 +236,12 @@ struct dlopen_child {
 extern "C" __attribute__((noinline)) int
 bpftime_dlopen_test_main_program_func(int value)
 {
-	asm volatile("" ::: "memory");
-	return value + 1;
+	// A volatile, stack-backed body keeps the function large enough for the
+	// Frida trampoline in Release; an empty-ish body collapses to a 4-byte
+	// lea/ret and fails with GUM_ATTACH_WRONG_SIGNATURE.
+	volatile int acc = value;
+	acc = acc + 1;
+	return acc;
 }
 
 } // namespace
@@ -338,14 +345,25 @@ TEST_CASE(
 			   initial_sym.offset);
 	REQUIRE(create_array_map(MAP_B_FD, "dlopen_map_b") >= 0);
 	REQUIRE(create_hit_prog(PROG_B_FD, MAP_B_FD, "dlopen_prog_b") >= 0);
-	// Register the unmapped DSO uprobe BEFORE spawning the child so startup
-	// exercises skipping unmapped modules without force-loading them.
-	create_uprobe_link(PROG_B_FD, late_sym.path.c_str(), late_sym.offset);
+	// Register the unmapped DSO uprobe (plus an absent optional DSO) BEFORE
+	// spawning the child so startup snapshots them into process-private
+	// pending_uprobes without force-loading them.
+	create_uprobe_link(PROG_B_FD,
+			   "/nonexistent/bpftime_missing_optional_target.so",
+			   0x10);
+	const auto [late_perf_fd, late_link_fd] = create_uprobe_link(
+		PROG_B_FD, late_sym.path.c_str(), late_sym.offset);
 
 	dlopen_child child(late_sym.path.c_str());
 	REQUIRE(read_line(child.output) == "ready");
 	REQUIRE(read_map_value(MAP_A_FD) == 1);
 	REQUIRE(read_map_value(MAP_B_FD) == 0);
+
+	// Remove the link and perf handlers from SHM after child startup to
+	// prove dlopen() attaches strictly from process-private pending_uprobes
+	// without scanning SHM.
+	bpftime_close(late_link_fd);
+	bpftime_close(late_perf_fd);
 
 	child.command('l');
 	REQUIRE(read_map_value(MAP_A_FD) == 2);
@@ -359,7 +377,7 @@ TEST_CASE(
 }
 
 TEST_CASE(
-	"Preloaded agent attaches uprobe links registered in SHM after startup on subsequent dlopen",
+	"Preloaded agent does not scan SHM for post-startup uprobe links on dlopen",
 	"[agent][dlopen]")
 {
 	shm_fixture shm;
@@ -375,15 +393,15 @@ TEST_CASE(
 	REQUIRE(read_line(child.output) == "ready");
 	REQUIRE(read_map_value(MAP_A_FD) == 1);
 
-	// Register the second uprobe link AFTER the child has already finished
-	// startup with zero startup -ENOENT uprobes.
+	// Register a new uprobe link AFTER startup: host dlopen() must stay
+	// process-local and not scan SHM for post-startup registrations.
 	REQUIRE(create_array_map(MAP_B_FD, "dlopen_post_map_b") >= 0);
 	REQUIRE(create_hit_prog(PROG_B_FD, MAP_B_FD, "dlopen_post_prog_b") >= 0);
 	create_uprobe_link(PROG_B_FD, late_sym.path.c_str(), late_sym.offset);
 
 	child.command('l');
 	REQUIRE(read_map_value(MAP_A_FD) == 2);
-	REQUIRE(read_map_value(MAP_B_FD) == 1);
+	REQUIRE(read_map_value(MAP_B_FD) == 0);
 
 	REQUIRE(child.wait_exit() == 0);
 }
@@ -407,33 +425,34 @@ TEST_CASE(
 	REQUIRE(create_array_map(MAP_A_FD, "dlopen_symlink_map_a") >= 0);
 	REQUIRE(create_hit_prog(PROG_A_FD, MAP_A_FD, "dlopen_symlink_prog_a") >=
 		0);
-	// The link targets the canonical realpath; the child dlopens the alias.
+	REQUIRE(create_array_map(MAP_B_FD, "dlopen_symlink_map_b") >= 0);
+	REQUIRE(create_hit_prog(PROG_B_FD, MAP_B_FD, "dlopen_symlink_prog_b") >=
+		0);
+	// Both links target the canonical realpath and are snapshotted into the
+	// process-private pending_uprobes at startup; the child dlopens the
+	// symlink alias, so only the (st_dev, st_ino) inode fallback matches.
 	create_uprobe_link(PROG_A_FD, late_sym.path.c_str(), late_sym.offset);
+	create_uprobe_link(PROG_B_FD, late_sym.path.c_str(), late_sym.offset);
 
 	dlopen_child child(symlink_path.c_str());
 	REQUIRE(read_line(child.output) == "ready");
 	REQUIRE(read_map_value(MAP_A_FD) == 0);
+	REQUIRE(read_map_value(MAP_B_FD) == 0);
 
+	// The symlink dlopen attaches both startup-pending canonical links; the
+	// helper then calls the target function once, firing each uprobe.
 	child.command('l');
 	REQUIRE(read_map_value(MAP_A_FD) == 1);
+	REQUIRE(read_map_value(MAP_B_FD) == 1);
 	child.command('c');
 	REQUIRE(read_map_value(MAP_A_FD) == 2);
-
-	// A second link on the same canonical path, registered after the
-	// symlink dlopen, attaches on the next dlopen and fires as well.
-	REQUIRE(create_array_map(MAP_B_FD, "dlopen_symlink_map_b") >= 0);
-	REQUIRE(create_hit_prog(PROG_B_FD, MAP_B_FD, "dlopen_symlink_prog_b") >=
-		0);
-	create_uprobe_link(PROG_B_FD, late_sym.path.c_str(), late_sym.offset);
-	child.command('l');
-	REQUIRE(read_map_value(MAP_A_FD) == 3);
-	REQUIRE(read_map_value(MAP_B_FD) == 1);
+	REQUIRE(read_map_value(MAP_B_FD) == 2);
 
 	REQUIRE(child.wait_exit() == 0);
 }
 
 TEST_CASE(
-	"Late attach gate attaches a pending main-program uprobe with an empty module name",
+	"Startup scan attaches a main-program uprobe with an empty module name",
 	"[agent][dlopen]")
 {
 	using namespace bpftime;
@@ -442,9 +461,12 @@ TEST_CASE(
 	REQUIRE(create_array_map(MAP_A_FD, "dlopen_main_map") >= 0);
 	REQUIRE(create_hit_prog(PROG_A_FD, MAP_A_FD, "dlopen_main_prog") >= 0);
 
+	auto frida = std::make_unique<frida_attach_impl>();
+	// "" names the main program, which the gate always treats as mapped.
+	REQUIRE(frida->is_module_mapped("") == true);
 	bpf_attach_ctx ctx;
 	ctx.register_attach_impl(
-		{ ATTACH_UPROBE }, std::make_unique<frida_attach_impl>(),
+		{ ATTACH_UPROBE }, std::move(frida),
 		[](const std::string_view &sv, int &err) {
 			std::unique_ptr<attach_private_data> data =
 				std::make_unique<frida_attach_private_data>();
@@ -454,20 +476,105 @@ TEST_CASE(
 			}
 			return data;
 		});
-	runtime_config config;
-	config.set_vm_name(DEFAULT_VM_NAME);
-	REQUIRE(ctx.init_attach_ctx_from_handlers(config) == 0);
 
-	// "" names the main program; the link is pending until the next pass.
 	void *base = get_module_base_addr("");
 	REQUIRE(base != nullptr);
+	// Register the main-program link BEFORE the startup scan. Because the
+	// empty module name is mapped, init_attach_ctx_from_handlers() attaches
+	// it directly instead of deferring it into pending_uprobes.
 	create_uprobe_link(
 		PROG_A_FD, "",
 		(uintptr_t)&bpftime_dlopen_test_main_program_func -
 			(uintptr_t)base);
-	REQUIRE(ctx.attach_uninstantiated_handlers(config) == 0);
+
+	runtime_config config;
+	config.set_vm_name(DEFAULT_VM_NAME);
+	REQUIRE(ctx.init_attach_ctx_from_handlers(config) == 0);
 	REQUIRE(bpftime_dlopen_test_main_program_func(1) == 2);
 	REQUIRE(read_map_value(MAP_A_FD) == 1);
+
+	ctx.destroy_all_attach_links();
+	ctx.reset_instantiated_state();
+}
+
+TEST_CASE(
+	"Pending uprobe compaction repoints the missed-module hint when an entry moves",
+	"[agent][dlopen]")
+{
+	using namespace bpftime;
+	using namespace bpftime::attach;
+	struct scripted_attach_impl final : public base_attach_impl {
+		const char *unmapped_path = nullptr;
+		int attach_calls = 0;
+		int detach_by_id(int) override { return 0; }
+		int create_attach_with_ebpf_callback(
+			ebpf_run_callback &&, const attach_private_data &,
+			int) override
+		{
+			++attach_calls;
+			return allocate_id();
+		}
+		bool is_module_mapped(const char *m) const override
+		{
+			return unmapped_path == nullptr ||
+			       std::strcmp(unmapped_path, m) != 0;
+		}
+	};
+	struct dummy_private_data final : public attach_private_data {
+		int initialize_from_string(const std::string_view &) override
+		{
+			return 0;
+		}
+		std::string to_string() const override { return {}; }
+	};
+	shm_fixture shm;
+	REQUIRE(create_array_map(MAP_A_FD, "dlopen_compact_map") >= 0);
+	REQUIRE(create_hit_prog(PROG_A_FD, MAP_A_FD,
+				 "dlopen_compact_prog") >= 0);
+	// Handler id order: z attaches first and its slot is dropped, x stays
+	// unmapped (the missed hint), y:1 maps but fails once, y:2 maps and
+	// must still attach in the same pass instead of matching the hint
+	// left stale by the compaction.
+	constexpr const char *z = "/nonexistent/bpftime_pc_z.so";
+	constexpr const char *x = "/nonexistent/bpftime_pc_x.so";
+	constexpr const char *y = "/nonexistent/bpftime_pc_y.so";
+	create_uprobe_link(PROG_A_FD, z, 0);
+	create_uprobe_link(PROG_A_FD, x, 0);
+	create_uprobe_link(PROG_A_FD, y, 1);
+	create_uprobe_link(PROG_A_FD, y, 2);
+
+	auto impl = std::make_unique<scripted_attach_impl>();
+	auto *impl_ptr = impl.get();
+	STATIC_REQUIRE(sizeof(bpf_attach_ctx) < 32768);
+	bpf_attach_ctx ctx;
+	bool startup = true;
+	const std::string y_fail = std::string(y) + ":1";
+	ctx.register_attach_impl(
+		{ ATTACH_UPROBE }, std::move(impl),
+		[&](const std::string_view &sv, int &err)
+			-> std::unique_ptr<attach_private_data> {
+			if (startup) {
+				err = -ENOENT;
+				return nullptr;
+			}
+			if (sv == y_fail) {
+				err = -EINVAL;
+				return nullptr;
+			}
+			err = 0;
+			return std::make_unique<dummy_private_data>();
+		});
+	runtime_config config;
+	config.set_vm_name(DEFAULT_VM_NAME);
+	REQUIRE(ctx.init_attach_ctx_from_handlers(config) == 0);
+	REQUIRE(ctx.has_pending_uprobes());
+
+	startup = false;
+	impl_ptr->unmapped_path = x;
+	REQUIRE(ctx.attach_pending_uprobes() == 0);
+	// z and y:2 attach; x stays unmapped and y:1 retries on a later pass.
+	REQUIRE(impl_ptr->attach_calls == 2);
+	REQUIRE(ctx.has_pending_uprobes());
 
 	ctx.destroy_all_attach_links();
 	ctx.reset_instantiated_state();

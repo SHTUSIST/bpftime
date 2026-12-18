@@ -11,14 +11,14 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
-#ifdef __linux__
-#include <link.h>
-#include <sys/stat.h>
-#endif
 #if __APPLE__
 #include <mach-o/dyld.h>
+#else
+#include <link.h>
+#include <sys/stat.h>
 #endif
 #include <memory>
 #include <string>
@@ -375,24 +375,56 @@ bool frida_attach_impl::is_module_mapped(const char *module_name) const
 	(void)module_name;
 	return true;
 #else
-	if (get_module_base_addr(module_name) != nullptr)
+	if (!module_name || module_name[0] == '\0')
 		return true;
-	if (!module_name || !*module_name)
-		return false;
+	// Compare basenames in memory via dl_iterate_phdr (zero /proc/self/maps
+	// reads and zero GLib allocations); merged-/usr paths can differ by
+	// prefix (/lib vs /usr/lib), and the subsequent private-data lookup
+	// resolves the exact module base.
+	const char *slash = std::strrchr(module_name, '/');
+	const char *target = slash ? slash + 1 : module_name;
+	if (target[0] == '\0')
+		return true;
+	struct basename_match_ctx {
+		const char *target;
+		bool found = false;
+	} bctx{ target, false };
+	dl_iterate_phdr(
+		[](struct dl_phdr_info *info, size_t, void *data) -> int {
+			auto *c = static_cast<basename_match_ctx *>(data);
+			if (!info || !info->dlpi_name ||
+			    info->dlpi_name[0] == '\0')
+				return 0;
+			const char *s = std::strrchr(info->dlpi_name, '/');
+			const char *base = s ? s + 1 : info->dlpi_name;
+			if (std::strcmp(base, c->target) == 0) {
+				c->found = true;
+				return 1;
+			}
+			return 0;
+		},
+		&bctx);
+	if (bctx.found)
+		return true;
+#ifdef __linux__
 	// Frida 17 only matches the exact path used at dlopen(). When a DSO was
-	// loaded through a symlink, match the requested path by (st_dev, st_ino).
+	// loaded through a symlink its basename differs from the canonical
+	// target, so match the requested path by (st_dev, st_ino). The fallback
+	// is stateless: nothing is retained across gate passes, and host errno is
+	// preserved.
 	const int saved_errno = errno;
 	bool found = false;
-	struct stat target;
-	if (stat(module_name, &target) == 0) {
-		struct match_ctx {
+	struct stat target_stat;
+	if (stat(module_name, &target_stat) == 0) {
+		struct inode_match_ctx {
 			dev_t dev;
 			ino_t ino;
 			bool found;
-		} ctx{ target.st_dev, target.st_ino, false };
+		} ictx{ target_stat.st_dev, target_stat.st_ino, false };
 		dl_iterate_phdr(
 			[](struct dl_phdr_info *info, size_t, void *data) {
-				auto *match = static_cast<match_ctx *>(data);
+				auto *match =
+					static_cast<inode_match_ctx *>(data);
 				struct stat sb;
 				if (info->dlpi_name && *info->dlpi_name &&
 				    stat(info->dlpi_name, &sb) == 0 &&
@@ -403,10 +435,13 @@ bool frida_attach_impl::is_module_mapped(const char *module_name) const
 				}
 				return 0;
 			},
-			&ctx);
-		found = ctx.found;
+			&ictx);
+		found = ictx.found;
 	}
 	errno = saved_errno;
 	return found;
+#else
+	return false;
+#endif // __linux__
 #endif
 }

@@ -229,9 +229,17 @@ public:
 	// Same, using the handler manager of the global shared memory.
 	int init_attach_ctx_from_handlers(const runtime_config &config,
 					  int *failed_count = nullptr);
-	// Attach link handlers that are not yet instantiated without resetting
-	// active links. Non-blocking; skips when ctx_mutex or SHM epoch is busy.
-	int attach_uninstantiated_handlers(const runtime_config &config);
+	// Returns true when startup-recorded unmapped uprobes are still waiting
+	// for their target DSO to be loaded via dlopen().
+	bool has_pending_uprobes() const noexcept
+	{
+		return pending_uprobe_count.load(std::memory_order_acquire) !=
+		       0;
+	}
+	// Attach startup-recorded unmapped uprobes whose target DSO is now
+	// mapped. Process-local only: never reads SHM or takes
+	// shm_lifecycle_lock; non-blocking (skips when ctx_mutex is busy).
+	int attach_pending_uprobes();
 	// Instantiate only bpf_prog_handler entries from global SHM without
 	// attaching any uprobes or tracepoints (used by out-of-process perf
 	// event sampling in the collector).
@@ -314,6 +322,37 @@ private:
 		attach_impl_holders;
 	// Record which handlers were already instantiated
 	std::set<int> instantiated_handlers;
+	// Startup-recorded unmapped uprobe links waiting for their target DSO
+	// to be loaded via dlopen(). Fixed-capacity flat storage filled during
+	// the startup scan only: no heap container, no runtime allocation and
+	// no exit destructor on the injected hot path.
+	static constexpr std::size_t max_pending_uprobes = 128;
+	// PATH_MAX bound for a mapped DSO path.
+	static constexpr std::size_t pending_module_name_max = 4096;
+	// Flat interned path pool keeps sizeof(bpf_attach_ctx) ~22 KiB instead
+	// of 128 * 4 KiB (~529 KiB), safe on stack-allocated contexts and well
+	// below AArch64's 64 KiB stack-clash probe threshold.
+	static constexpr std::size_t pending_module_paths_capacity = 16384;
+	struct pending_uprobe_link {
+		int link_id;
+		int target_id;
+		int prog_id;
+		int attach_type;
+		uint32_t module_name_off;
+		bool has_attach_cookie;
+		uint64_t attach_cookie;
+		uint64_t offset;
+	};
+	// Only slots [0, pending_uprobe_count) and bytes
+	// [0, pending_module_paths_len) are valid, leaving the tail untouched
+	// in .bss when no uprobes are pending.
+	pending_uprobe_link pending_uprobes[max_pending_uprobes];
+	char pending_module_paths[pending_module_paths_capacity];
+	std::size_t pending_module_paths_len = 0;
+	std::atomic<std::size_t> pending_uprobe_count{ 0 };
+
+	int intern_pending_module_name(const char *module_name,
+				       uint32_t &out_off);
 
 	int instantiate_handler_at(const handler_manager *manager, int id,
 				   std::set<int> &stk,
@@ -324,6 +363,9 @@ private:
 	int instantiate_bpf_link_handler_at(int id,
 					    const bpf_link_handler &handler,
 					    bool handle_nv_attach_impl);
+	int instantiate_uprobe_perf_event(int id, int attach_type,
+					  const char *module_name,
+					  uint64_t offset);
 	int instantiate_perf_event_handler_at(
 		int id, const bpf_perf_event_handler &perf_handler);
 
