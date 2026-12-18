@@ -117,3 +117,11 @@ jobs:
           # (runtime/unit-test/test_get_stack.cpp), before any global shm.
           ./build/runtime/unit-test/bpftime_runtime_tests \
             "CUDA watcher stops before shared-memory teardown"
+
+      - name: Run GPU verifier partial-failure regression
+        shell: bash
+        run: |
+          # CUDA-gated case in runtime/unit-test/test_attach_failures.cpp:
+          # a STRICT-mode GPU rejection must skip only the rejected handler.
+          ./build/runtime/unit-test/bpftime_runtime_tests \
+            "GPU verifier rejection skips only the rejected handler"

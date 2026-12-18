@@ -141,14 +141,17 @@ int bpf_attach_ctx::init_attach_ctx_from_handlers(
 				    manager, i, stk, config, true);
 			    err < 0) {
 #ifdef BPFTIME_ENABLE_CUDA_ATTACH
-				if (err == attach::GPU_VERIFIER_REJECTED) {
+				// STRICT mode: a rejected GPU handler only fails
+				// itself. CPU uprobes and syscall probes
+				// instantiated earlier in the same process stay
+				// attached, so log at error level and fall through
+				// to the common count-and-skip failure path instead
+				// of tearing the whole session down.
+				if (err == attach::GPU_VERIFIER_REJECTED)
 					SPDLOG_ERROR(
-						"GPU verifier rejected handler {}",
+						"GPU verifier rejected handler {}; skipping it and keeping every other attach link",
 						i);
-					destroy_all_attach_links_unlocked();
-					reset_instantiated_state_unlocked();
-					return err;
-				}
+				else
 #endif
 				SPDLOG_DEBUG(
 					"Failed to instantiate handler {}: {}",
