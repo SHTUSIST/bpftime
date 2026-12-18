@@ -96,12 +96,15 @@ int stack_trace_map_impl::fill_stack_trace(const uint64_t *frames,
 		if (!discard_old_one)
 			return -EEXIST;
 	}
+	uint32_t zero_end = cur == 0 ? max_stack_entries
+				     : std::min<uint32_t>(cur - 1,
+							  max_stack_entries);
 	__atomic_store_n(s, uint64_t(0), __ATOMIC_RELEASE);
 	if (n > 0)
 		std::memcpy(dst, frames, n * sizeof(uint64_t));
-	if (n < max_stack_entries)
+	if (n < zero_end)
 		std::memset(dst + n, 0,
-			    size_t(max_stack_entries - n) * sizeof(uint64_t));
+			    size_t(zero_end - n) * sizeof(uint64_t));
 	// One release store publishes count + filled state atomically.
 	__atomic_store_n(s, uint64_t(n) + 1, __ATOMIC_RELEASE);
 	return id;
