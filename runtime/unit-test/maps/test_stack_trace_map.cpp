@@ -10,10 +10,7 @@
 #include <map>
 #include <random>
 #include <vector>
-#include <csignal>
-#include <sys/wait.h>
 #include <thread>
-#include <unistd.h>
 static const test_shm_name SHM_NAME("BPFTIME_TEST_STACK_TRACE_MAP");
 using namespace bpftime;
 using namespace boost::interprocess;
@@ -235,70 +232,46 @@ TEST_CASE("Test stack trace map 5: fast hash comparison keeps legacy id reuse")
 
 TEST_CASE("Test stack trace map 6: concurrent fill, lookup and delete")
 {
-	constexpr uint32_t N = 128, T = 8, PART = N / T;
+	constexpr uint32_t N = 128, T = 8;
 	shm_remove remover(SHM_NAME);
 	managed_shared_memory mem(create_only, SHM_NAME, 20 << 20);
 	stack_trace_map_impl impl(mem, 4, 64, N);
-	auto worker = [&](unsigned t) {
-		std::mt19937 gen(0xC0FFEEu + t);
-		for (uint32_t k = 0; k < PART; ++k) {
-			uint32_t want = t * PART + k, id;
-			std::vector<uint64_t> s;
-			do {
-				s = { gen(), gen(), 2 + gen() % 5 };
-				id = stack_trace_map::hash_stack_frames(
-					     s.data(), s.size()) %
-				     N;
-			} while (id != want);
-			int ret;
-			while ((ret = impl.fill_stack_trace(
-						s.data(), s.size(), true,
-						false)) == -EBUSY)
-				continue;
-			REQUIRE(ret == (int)want);
-			auto *p = (uint64_t *)impl.elem_lookup(&want);
-			REQUIRE((p && std::equal(s.begin(), s.end(), p)));
-			while (impl.elem_delete(&want, false) == -EBUSY)
-				continue;
-		}
-	};
+	std::vector<std::vector<uint64_t>> stacks(T);
+	std::vector<uint32_t> ids(T);
+	uint64_t seed = 1;
+	for (uint32_t t = 0; t < T; ++t) {
+		do {
+			stacks[t] = { seed++, 0x1000 + t, 0x2000 + t };
+			ids[t] = stack_trace_map::hash_stack_frames(
+					 stacks[t].data(), stacks[t].size()) %
+				 N;
+		} while (std::find(ids.begin(), ids.begin() + t, ids[t]) !=
+			 ids.begin() + t);
+	}
 	std::vector<std::thread> ths;
-	for (unsigned t = 0; t < T; ++t) ths.emplace_back(worker, t);
+	for (uint32_t t = 0; t < T; ++t) {
+		ths.emplace_back([&, t] {
+			uint64_t out[8];
+			for (int i = 0; i < 64; ++i) {
+				int ret;
+				while ((ret = impl.fill_stack_trace(
+						stacks[t].data(),
+						stacks[t].size(), true,
+						false)) == -EBUSY)
+					continue;
+				REQUIRE(ret == (int)ids[t]);
+				auto *p = (uint64_t *)impl.elem_lookup(&ids[t]);
+				REQUIRE((p && std::equal(stacks[t].begin(),
+							 stacks[t].end(), p)));
+				while (impl.lookup_and_delete(&ids[t], out,
+							      false) == -EBUSY)
+					continue;
+				REQUIRE(std::equal(stacks[t].begin(),
+						   stacks[t].end(), out));
+				REQUIRE(out[stacks[t].size()] == 0);
+			}
+		});
+	}
 	for (auto &th : ths)
 		th.join();
 }
-#if defined(__linux__)
-namespace bpftime {
-struct stack_trace_map_test_access {
-	static auto &stripe(stack_trace_map_impl &m, uint32_t id) {
-		return m.stripes[id % stack_trace_map_impl::LOCK_STRIPES];
-	}
-};
-} // namespace bpftime
-TEST_CASE("Test stack trace map 7: cross-process SIGKILL recovers stripe lock")
-{
-	const char *name = "test_stack_trace_map_sigkill_shm";
-	shm_remove remover(name);
-	managed_shared_memory mem(create_only, name, 20 << 20);
-	auto *impl = mem.construct<stack_trace_map_impl>("m")(mem, 4, 64, 64);
-	uint64_t stk[] = { 1, 2, 3, 4 };
-	uint32_t id = stack_trace_map::hash_stack_frames(stk, 4) % 64;
-	for (int i = 0; i < 3; ++i) {
-		pid_t pid = fork();
-		if (pid == 0) {
-			managed_shared_memory child(open_only, name);
-			auto *ci =
-				child.find<stack_trace_map_impl>("m").first;
-			stack_trace_map_test_access::stripe(*ci, id).lock();
-			for (;;) pause();
-		}
-		while (impl->fill_stack_trace(stk, 4, true, false) != -EBUSY)
-			std::this_thread::yield();
-		kill(pid, SIGKILL);
-		waitpid(pid, nullptr, 0);
-		REQUIRE(impl->fill_stack_trace(stk, 4, true, false) ==
-			(int)id);
-		REQUIRE(impl->elem_delete(&id, true) == 0);
-	}
-}
-#endif

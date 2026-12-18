@@ -16,8 +16,6 @@ stack_trace_map_impl::stack_trace_map_impl(
 	uint32_t value_size, uint32_t max_entries)
 	: max_entries(max_entries),
 	  max_stack_entries(value_size / sizeof(uint64_t)),
-	  bucket_stride(sizeof(bucket_hdr) +
-			max_stack_entries * sizeof(uint64_t)),
 	  buffer(memory.get_segment_manager())
 {
 	if (key_size != sizeof(uint32_t) ||
@@ -27,9 +25,9 @@ stack_trace_map_impl::stack_trace_map_impl(
 			key_size, value_size);
 		throw std::runtime_error("Invalid stack trace map dimensions");
 	}
-	// Sole SHM allocation: fixed zeroed buckets; later operations never
-	// touch the segment allocator.
-	buffer.resize(size_t(max_entries) * bucket_stride, 0);
+	// Sole SHM allocation: zeroed fixed slots (0 header = empty); later
+	// operations never touch the segment allocator.
+	buffer.resize(size_t(max_entries) * (size_t(max_stack_entries) + 1), 0);
 }
 
 void *stack_trace_map_impl::elem_lookup(const void *key)
@@ -37,11 +35,11 @@ void *stack_trace_map_impl::elem_lookup(const void *key)
 	long index = checked_index(key);
 	if (index < 0)
 		return nullptr;
-	if (__atomic_load_n(&bucket(index)->state, __ATOMIC_ACQUIRE) !=
-	    STATE_FILLED)
+	uint64_t *s = slot(index);
+	if (__atomic_load_n(s, __ATOMIC_ACQUIRE) == 0)
 		return errno = ENOENT, nullptr;
 	// Frames stay zero-padded beyond the recorded count.
-	return frame_area(index);
+	return s + 1;
 }
 
 // Stripe-held delete; value_out applies the kernel bpf_stackmap_extract
@@ -55,28 +53,14 @@ int stack_trace_map_impl::remove_locked(const void *key, void *value_out,
 	return with_robust_shm_lock(
 		true, from_syscall, stripes[index % LOCK_STRIPES],
 		[&]() -> int {
-			bucket_hdr *b = bucket(index);
-			if (__atomic_load_n(&b->state, __ATOMIC_ACQUIRE) !=
-			    STATE_FILLED)
+			uint64_t *s = slot(index);
+			if (__atomic_load_n(s, __ATOMIC_ACQUIRE) == 0)
 				return errno = ENOENT, -1;
-			uint64_t *src = frame_area(index);
-			if (value_out) {
-				uint32_t count =
-					std::min(b->count, max_stack_entries);
-				std::memcpy(value_out, src,
-					    count * sizeof(uint64_t));
-				std::memset(
-					static_cast<uint8_t *>(value_out) +
-						count * sizeof(uint64_t),
-					0,
-					(max_stack_entries - count) *
-						sizeof(uint64_t));
-			}
-			__atomic_store_n(&b->state, STATE_FREE,
-					 __ATOMIC_RELEASE);
-			b->count = 0;
-			std::memset(src, 0,
-				    max_stack_entries * sizeof(uint64_t));
+			if (value_out && max_stack_entries > 0)
+				std::memcpy(value_out, s + 1,
+					    size_t(max_stack_entries) *
+						    sizeof(uint64_t));
+			__atomic_store_n(s, uint64_t(0), __ATOMIC_RELEASE);
 			return 0;
 		},
 		"stack_trace_map_delete");
@@ -86,7 +70,7 @@ int stack_trace_map_impl::fill_stack_trace(const uint64_t *frames,
 					   size_t count, bool discard_old_one,
 					   bool compare_only_by_hash) noexcept
 {
-	// No allocation here: every bucket is preallocated at map creation,
+	// No allocation here: every slot is preallocated at map creation,
 	// so nothing on this path throws across the JIT frames.
 	uint32_t id = static_cast<uint32_t>(
 		stack_trace_map::hash_stack_frames(frames, count) %
@@ -95,15 +79,16 @@ int stack_trace_map_impl::fill_stack_trace(const uint64_t *frames,
 	robust_shm_trylock_guard guard(stripes[id % LOCK_STRIPES]);
 	if (!guard.owns_lock())
 		return -EBUSY;
-	bucket_hdr *b = bucket(id);
-	uint64_t *dst = frame_area(id);
+	uint64_t *s = slot(id), *dst = s + 1;
 	uint32_t n = static_cast<uint32_t>(
 		std::min(count, static_cast<size_t>(max_stack_entries)));
-	if (__atomic_load_n(&b->state, __ATOMIC_ACQUIRE) == STATE_FILLED) {
+	uint64_t cur = __atomic_load_n(s, __ATOMIC_ACQUIRE);
+	if (cur != 0) {
 		bool equals =
 			compare_only_by_hash ||
-			(b->count == n &&
-			 (n == 0 || std::equal(frames, frames + n, dst)));
+			(cur - 1 == n &&
+			 (n == 0 ||
+			  std::memcmp(dst, frames, n * sizeof(uint64_t)) == 0));
 		if (equals)
 			return id;
 		// Kernel bpf_get_stackid(): no BPF_F_REUSE_STACKID on a
@@ -111,12 +96,13 @@ int stack_trace_map_impl::fill_stack_trace(const uint64_t *frames,
 		if (!discard_old_one)
 			return -EEXIST;
 	}
-	__atomic_store_n(&b->state, STATE_FREE, __ATOMIC_RELEASE);
-	std::memset(dst, 0, max_stack_entries * sizeof(uint64_t));
-	for (uint32_t i = 0; i < n; ++i)
-		__atomic_store_n(dst + i, frames[i], __ATOMIC_RELAXED);
-	b->count = n;
-	// One release store publishes a fully written bucket.
-	__atomic_store_n(&b->state, STATE_FILLED, __ATOMIC_RELEASE);
+	__atomic_store_n(s, uint64_t(0), __ATOMIC_RELEASE);
+	if (n > 0)
+		std::memcpy(dst, frames, n * sizeof(uint64_t));
+	if (n < max_stack_entries)
+		std::memset(dst + n, 0,
+			    size_t(max_stack_entries - n) * sizeof(uint64_t));
+	// One release store publishes count + filled state atomically.
+	__atomic_store_n(s, uint64_t(n) + 1, __ATOMIC_RELEASE);
 	return id;
 }
