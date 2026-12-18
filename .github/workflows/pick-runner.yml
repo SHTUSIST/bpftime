@@ -33,9 +33,9 @@ on:
       local-slots:
         description: Jobs the organization's runners with those labels run at once
         type: number
-        # The x64 VM runners are three scale sets sharing these labels, up to
-        # 20 runners total (8 + 8 + 4) when arc-slots.yunwei37.com is unreachable.
-        default: 20
+        # Total self-hosted x64 runner capacity across all scale sets when
+        # arc-slots.yunwei37.com is unreachable.
+        default: 45
     outputs:
       runner:
         description: JSON value for runs-on
@@ -43,7 +43,10 @@ on:
 
 jobs:
   pick:
-    runs-on: ubuntu-latest
+    # Run the picker on the self-hosted pool for eunomia-bpf/bpftime so a full
+    # GitHub-hosted 20-runner queue (shared across the org) never starves free
+    # local runners waiting on a 2-second pick job; forks stay on ubuntu-latest.
+    runs-on: ${{ github.repository == 'eunomia-bpf/bpftime' && fromJSON('["self-hosted","linux","x64","vm"]') || 'ubuntu-latest' }}
     timeout-minutes: 5
     permissions:
       actions: read
