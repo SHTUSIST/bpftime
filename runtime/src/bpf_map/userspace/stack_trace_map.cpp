@@ -8,7 +8,6 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
-#include <stdexcept>
 using namespace bpftime;
 
 stack_trace_map_impl::stack_trace_map_impl(
@@ -20,10 +19,8 @@ stack_trace_map_impl::stack_trace_map_impl(
 {
 	if (key_size != sizeof(uint32_t) ||
 	    value_size % sizeof(uint64_t) != 0 || max_entries == 0) {
-		SPDLOG_ERROR(
-			"Invalid stack trace map key_size={} value_size={}",
-			key_size, value_size);
-		throw std::runtime_error("Invalid stack trace map dimensions");
+		this->max_entries = 0;
+		return;
 	}
 	// Sole SHM allocation: zeroed fixed slots (0 header = empty); later
 	// operations never touch the segment allocator.

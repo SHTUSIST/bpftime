@@ -236,39 +236,28 @@ TEST_CASE("Test stack trace map 6: concurrent fill, lookup and delete")
 	shm_remove remover(SHM_NAME);
 	managed_shared_memory mem(create_only, SHM_NAME, 20 << 20);
 	stack_trace_map_impl impl(mem, 4, 64, N);
-	std::vector<std::vector<uint64_t>> stacks(T);
-	std::vector<uint32_t> ids(T);
-	uint64_t seed = 1;
+	uint64_t stacks[T][3], seed = 1;
+	uint32_t ids[T]{};
 	for (uint32_t t = 0; t < T; ++t) {
 		do {
-			stacks[t] = { seed++, 0x1000 + t, 0x2000 + t };
-			ids[t] = stack_trace_map::hash_stack_frames(
-					 stacks[t].data(), stacks[t].size()) %
-				 N;
-		} while (std::find(ids.begin(), ids.begin() + t, ids[t]) !=
-			 ids.begin() + t);
+			stacks[t][0] = seed++;
+			stacks[t][1] = 0x1000 + t;
+			stacks[t][2] = 0x2000 + t;
+			ids[t] = stack_trace_map::hash_stack_frames(stacks[t], 3) % N;
+		} while (std::find(ids, ids + t, ids[t]) != ids + t);
 	}
-	std::vector<std::thread> ths;
+	std::thread ths[T];
 	for (uint32_t t = 0; t < T; ++t) {
-		ths.emplace_back([&, t] {
+		ths[t] = std::thread([&, t] {
 			uint64_t out[8];
 			for (int i = 0; i < 64; ++i) {
-				int ret;
-				while ((ret = impl.fill_stack_trace(
-						stacks[t].data(),
-						stacks[t].size(), true,
-						false)) == -EBUSY)
-					continue;
-				REQUIRE(ret == (int)ids[t]);
+				int r;
+				while ((r = impl.fill_stack_trace(stacks[t], 3, true, false)) == -EBUSY) {}
+				REQUIRE(r == (int)ids[t]);
 				auto *p = (uint64_t *)impl.elem_lookup(&ids[t]);
-				REQUIRE((p && std::equal(stacks[t].begin(),
-							 stacks[t].end(), p)));
-				while (impl.lookup_and_delete(&ids[t], out,
-							      false) == -EBUSY)
-					continue;
-				REQUIRE(std::equal(stacks[t].begin(),
-						   stacks[t].end(), out));
-				REQUIRE(out[stacks[t].size()] == 0);
+				REQUIRE((p && std::equal(stacks[t], stacks[t] + 3, p)));
+				while (impl.lookup_and_delete(&ids[t], out, false) == -EBUSY) {}
+				REQUIRE((std::equal(stacks[t], stacks[t] + 3, out) && out[3] == 0));
 			}
 		});
 	}
