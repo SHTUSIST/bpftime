@@ -131,7 +131,48 @@ TEST_CASE("Failed handler instantiation is reported, not swallowed")
 	REQUIRE(ctx.init_attach_ctx_from_handlers(manager, config) == 0);
 	REQUIRE(count_aggregate_warnings() == 1);
 
-	ctx.destroy_all_attach_links();
+	// 4) destroy_all_attach_links detaches every link even if one fails,
+	//    and a software perf event link does not pollute attach state.
+	struct partial_fail_impl : attach::base_attach_impl {
+		int detach_calls = 0;
+		int fail_id = -1;
+		int detach_by_id(int id) override
+		{
+			++detach_calls;
+			return id == fail_id ? -EIO : 0;
+		}
+		int create_attach_with_ebpf_callback(
+			attach::ebpf_run_callback &&,
+			const attach::attach_private_data &, int) override
+		{
+			return allocate_id();
+		}
+	};
+	constexpr int custom_type = 900;
+	auto impl = std::make_unique<partial_fail_impl>();
+	auto *impl_raw = impl.get();
+	ctx.register_attach_impl(
+		{ custom_type }, std::move(impl),
+		[](const std::string_view &, int &err) {
+			err = 0;
+			return std::make_unique<attach::attach_private_data>();
+		});
+	REQUIRE(manager->set_handler(
+			1, bpf_perf_event_handler(custom_type, "a", segment),
+			segment) == 1);
+	REQUIRE(manager->set_handler(2, bpf_link_handler(0, 1), segment) == 2);
+	REQUIRE(manager->set_handler(3, bpf_link_handler(0, 1), segment) == 3);
+	REQUIRE(manager->set_handler(
+			4, bpf_perf_event_handler(0, 0, 0, segment),
+			segment) == 4);
+	REQUIRE(manager->set_handler(5, bpf_link_handler(0, 4), segment) == 5);
+	failed = -1;
+	REQUIRE(ctx.init_attach_ctx_from_handlers(manager, config,
+						  &failed) == 0);
+	REQUIRE(failed == 1);
+	impl_raw->fail_id = 1;
+	REQUIRE(ctx.destroy_all_attach_links() == -EIO);
+	REQUIRE(impl_raw->detach_calls == 2);
 	ctx.reset_instantiated_state();
 	manager->clear_all(segment);
 	segment.destroy_ptr(manager);

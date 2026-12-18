@@ -16,7 +16,6 @@
 #include <map>
 #include <memory>
 #include <optional>
-#include <set>
 #include <mutex>
 #include <string_view>
 #include <unordered_map>
@@ -211,22 +210,11 @@ public:
 	bpf_attach_ctx();
 	~bpf_attach_ctx();
 
-	// Create a bpf_attach_ctx from a handler manager, instantiating every
-	// handler in it. Returns 0 once the scanned handlers are confirmed
-	// stable, or -EAGAIN when the shm epoch kept moving. A handler that
-	// fails to instantiate does not abort the other handlers: when the
-	// scan is confirmed stable, the failures are reported as one
-	// SPDLOG_WARN and the number of distinct handlers that still are not
-	// instantiated at the end of the stable scan is written to
-	// failed_count (when non-null). failed_count is set to zero on entry
-	// and stays zero on a non-zero return, so it is meaningful only when
-	// the call returns 0. The added parameter has a default argument, so
-	// existing callers stay source-compatible and the class layout is
-	// unchanged.
+	// Instantiate every handler in manager. Failed handlers are skipped,
+	// logged once as a summary warning, and counted in *failed_count if non-null.
 	int init_attach_ctx_from_handlers(const handler_manager *manager,
 					  const runtime_config &config,
 					  int *failed_count = nullptr);
-	// Same, using the handler manager of the global shared memory.
 	int init_attach_ctx_from_handlers(const runtime_config &config,
 					  int *failed_count = nullptr);
 	// Attach link handlers that are not yet instantiated without resetting
@@ -236,32 +224,24 @@ public:
 	// attaching any uprobes or tracepoints (used by out-of-process perf
 	// event sampling in the collector).
 	int instantiate_progs_from_handlers(const runtime_config &config);
-	// Register an attach implementation. Attach manager will take its
-	// ownership. The third argument is a function that initializes a
-	// corresponding attach private data with the given string.
+	// Register an attach implementation (takes ownership) and its private-data parser.
 	void register_attach_impl(
 		std::initializer_list<int> &&attach_types,
 		std::unique_ptr<attach::base_attach_impl> &&impl,
 		std::function<std::unique_ptr<attach::attach_private_data>(
 			const std::string_view &, int &)>
 			private_data_creator);
-	// Destroy a specific attach link
 	int destroy_instantiated_attach_link(int link_id);
-	// Destroy all instantiated attach links
 	int destroy_all_attach_links();
-	// Clear all instantiated state (programs/perf events/link bookkeeping).
-	// Attach implementations stay registered, so the context can be reused
-	// for a new tracing session without destroying the whole object.
+	// Clear instantiated programs/perf events/links while keeping attach impls.
 	void reset_instantiated_state();
 	std::optional<attach::base_attach_impl *>
 	get_attach_impl_by_attach_type(int attach_type)
 	{
-		if (auto itr = attach_impls.find(attach_type);
-		    itr != attach_impls.end()) {
-			return itr->second.first;
-		} else {
-			return {};
-		}
+		auto itr = attach_impls.find(attach_type);
+		return itr != attach_impls.end() ?
+			       std::optional{ itr->second.first } :
+			       std::nullopt;
 	}
 	bpftime_prog *find_instantiated_prog(int handler_id) const;
 
@@ -312,12 +292,16 @@ private:
 	// Holds the ownership of all attach impls
 	std::vector<std::unique_ptr<attach::base_attach_impl>>
 		attach_impl_holders;
-	// Record which handlers were already instantiated
-	std::set<int> instantiated_handlers;
+
+	bool is_handler_instantiated(int id) const noexcept
+	{
+		return instantiated_progs.contains(id) ||
+		       instantiated_attach_links.contains(id) ||
+		       instantiated_perf_events.contains(id);
+	}
 
 	int instantiate_handler_at(const handler_manager *manager, int id,
-				   std::set<int> &stk,
-				   const runtime_config &config,
+				   int depth, const runtime_config &config,
 				   bool handle_nv_attach_impl);
 	int instantiate_prog_handler_at(int id, const bpf_prog_handler &handler,
 					const runtime_config &config);
