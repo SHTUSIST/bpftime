@@ -16,6 +16,15 @@ entry is a design problem until a maintainer decides again. Every entry quotes
 the maintainer verbatim; changing a decision means adding a new entry.
 
 
+- **2026-12-18: pin `example/otel-ebpf-profiler` to official release tag `v0.0.202632` instead of tracking rolling upstream `main`, and gate it in CI**.
+
+  > 能不能指定 release 版本，不要追
+  >
+  > 嗯，example。去锁定，并且example 里面要加入 ci 确保能 work，example 的文档也要按照对外标准写好
+
+  - `example/otel-ebpf-profiler` pins upstream `open-telemetry/opentelemetry-ebpf-profiler` to official release tag `v0.0.202632` (`af6a487f9f0f`), avoiding rolling `main` ABI and config churn.
+  - `.github/workflows/test-otel-ebpf-profiler.yml` builds and runs the unmodified pinned collector end-to-end as an unprivileged user across both uprobe mode (`probe_links`) and default out-of-process On-CPU sampling (C and Python targets without `LD_PRELOAD` on the targets). Upgrades move deliberately between official release tags.
+
 - **2026-12-18: enforce `runtime/` `std::` safety via compiler flags (`-fno-exceptions`) tracked in #1315 while preferring zero-overhead `std::` views over raw pointers** (#1303, tracking #1315; clarifies the 2026-12-18 runtime redlines `#1280`/`#1281` below).
 
   > 标准库是不是可以白名单啥的？
