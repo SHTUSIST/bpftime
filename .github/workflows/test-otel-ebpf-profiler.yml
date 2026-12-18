@@ -1,0 +1,151 @@
+name: OpenTelemetry eBPF profiler example
+
+# Builds the unmodified upstream OpenTelemetry eBPF profiler at pinned release
+# tag v0.0.202632 (dynamic ELF for LD_PRELOAD) and runs both rootless uprobe
+# mode and out-of-process C + Python CPU sampling mode as an unprivileged user.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 4 * * 1"
+  push:
+    branches: ["master"]
+    paths:
+      - ".github/workflows/test-otel-ebpf-profiler.yml"
+      - ".github/actions/ccache/**"
+      - "example/otel-ebpf-profiler/**"
+      - "runtime/syscall-server/**"
+      - "runtime/agent/**"
+      - "runtime/src/**"
+      - "runtime/include/**"
+      - "runtime/CMakeLists.txt"
+      - "attach/frida_uprobe_attach_impl/**"
+      - "attach/text_segment_transformer/**"
+      - "attach/base_attach_impl/**"
+      - "vm/**"
+      - "cmake/**"
+      - "third_party/**"
+      - "CMakeLists.txt"
+      - ".gitmodules"
+      - "!**.md"
+  pull_request:
+    branches: ["master"]
+    paths:
+      - ".github/workflows/test-otel-ebpf-profiler.yml"
+      - ".github/actions/ccache/**"
+      - "example/otel-ebpf-profiler/**"
+      - "runtime/syscall-server/**"
+      - "runtime/agent/**"
+      - "runtime/src/**"
+      - "runtime/include/**"
+      - "runtime/CMakeLists.txt"
+      - "attach/frida_uprobe_attach_impl/**"
+      - "attach/text_segment_transformer/**"
+      - "attach/base_attach_impl/**"
+      - "vm/**"
+      - "cmake/**"
+      - "third_party/**"
+      - "CMakeLists.txt"
+      - ".gitmodules"
+      - "!**.md"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+jobs:
+  otel-ebpf-profiler:
+    if: github.event_name != 'schedule' || github.repository == 'eunomia-bpf/bpftime'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      OTEL_PROFILER_TAG: v0.0.202632
+    steps:
+      - name: Checkout bpftime
+        uses: actions/checkout@v4
+
+      - name: Initialize required submodules
+        run: |
+          git submodule update --init --depth 1 third_party/bpftool third_party/spdlog third_party/Catch2 third_party/argparse third_party/ubpf
+          git -C third_party/bpftool submodule update --init --depth 1 libbpf
+          git -C third_party/ubpf submodule update --init --depth 1 external/bpf_conformance
+
+      - name: Enable ccache
+        uses: ./.github/actions/ccache
+        with:
+          variant: otel-ebpf-profiler
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends \
+            binutils-dev libboost-all-dev libelf-dev zlib1g-dev libzstd-dev libssl-dev \
+            ninja-build libyaml-cpp-dev clang-17 llvm-17 lld-17 \
+            python3 gcc g++ make pkg-config
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.25"
+          cache: false
+
+      - name: Cache pinned dynamic collector binary
+        id: otel-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/otel-bin
+          key: otel-ebpf-profiler-${{ env.OTEL_PROFILER_TAG }}-${{ runner.os }}-${{ runner.arch }}-go1.25-v1
+
+      - name: Build pinned upstream collector (dynamic ELF)
+        if: steps.otel-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/otel-bin"
+          git clone --depth 1 --branch "$OTEL_PROFILER_TAG" \
+            https://github.com/open-telemetry/opentelemetry-ebpf-profiler.git \
+            "$RUNNER_TEMP/otel-src"
+          cd "$RUNNER_TEMP/otel-src"
+          make ebpf generate-collector
+          cd cmd/otelcol-ebpf-profiler
+          CGO_ENABLED=1 go build -tags "osusergo,netgo" \
+            -ldflags "-linkmode=external" \
+            -o "$RUNNER_TEMP/otel-bin/otelcol-ebpf-profiler-dyn"
+          readelf -l "$RUNNER_TEMP/otel-bin/otelcol-ebpf-profiler-dyn" | grep -q INTERP
+
+      - name: Build bpftime runtime libraries
+        run: |
+          set -euo pipefail
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DBPFTIME_LLVM_JIT=OFF -DBPFTIME_ENABLE_CUDA_ATTACH=OFF \
+            -DBPFTIME_BUILD_WITH_LIBBPF=ON
+          cmake --build build --target \
+            bpftime-agent bpftime-syscall-server bpftime_text_segment_transformer \
+            -j"$(nproc)"
+
+      - name: Allow unprivileged perf events and sibling process memory reads
+        run: |
+          set -euo pipefail
+          sudo sysctl -w kernel.perf_event_paranoid=2
+          sudo sysctl -w kernel.yama.ptrace_scope=0
+          cat /proc/sys/kernel/perf_event_paranoid
+          cat /proc/sys/kernel/yama/ptrace_scope
+          id
+
+      - name: Run rootless OpenTelemetry eBPF profiler (probe + cpu modes)
+        run: |
+          set -euo pipefail
+          chmod +x "$RUNNER_TEMP/otel-bin/otelcol-ebpf-profiler-dyn"
+          OTEL_COLLECTOR_BIN="$RUNNER_TEMP/otel-bin/otelcol-ebpf-profiler-dyn" \
+          BUILD_DIR="$PWD/build" \
+          LOG_DIR="$PWD/example/otel-ebpf-profiler/.run-logs/ci" \
+            ./example/otel-ebpf-profiler/scripts/run.sh --mode all
+
+      - name: Upload example logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: otel-ebpf-profiler-logs
+          path: example/otel-ebpf-profiler/.run-logs/ci
+          if-no-files-found: ignore
