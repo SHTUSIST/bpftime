@@ -174,7 +174,6 @@ void *prog_array_map_impl::elem_lookup(const void *key)
 	current_thread_lookup_val = fd;
 	return &current_thread_lookup_val;
 #else
-	errno = ENOENT;
 	return nullptr;
 #endif
 }
@@ -212,8 +211,7 @@ long prog_array_map_impl::elem_update(const void *key, const void *value,
 	return 0;
 #else
 	(void)flags;
-	errno = EBADF;
-	return -1;
+	return -EBADF;
 #endif
 }
 
