@@ -5,6 +5,8 @@
 #include <cerrno>
 #include <charconv>
 #include <csignal>
+#include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
@@ -30,8 +32,16 @@
 #include <boost/interprocess/shared_memory_object.hpp>
 #if __linux__
 #include <grp.h>
+#include <linux/elf.h>
 #include <spawn.h>
+#include <sys/ptrace.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
+#include <sys/user.h>
+#if defined(__aarch64__)
+#include <asm/ptrace.h>
+#endif
 #endif
 #ifdef __APPLE__
 #include <crt_externs.h>
@@ -306,6 +316,158 @@ __asm__(".pushsection .rodata\n"
 	".hidden bpftime_frida_bootstrap_end\n"
 	"bpftime_frida_bootstrap_end:\n"
 	".popsection\n");
+
+namespace
+{
+// Plan 2A (#860): pick a TID parked in an external-wait syscall (holds no
+// allocator/loader lock); the leader qualifies too.
+std::optional<pid_t> find_safe_wait_tid(pid_t pid)
+{
+	static constexpr long kWaits[] = {
+		SYS_ppoll, SYS_pselect6, SYS_nanosleep, SYS_clock_nanosleep,
+		SYS_epoll_pwait, SYS_accept4, SYS_wait4, SYS_rt_sigsuspend,
+#ifdef SYS_epoll_pwait2
+		SYS_epoll_pwait2,
+#endif
+#ifdef SYS_poll
+		SYS_poll, SYS_select, SYS_pause, SYS_epoll_wait, SYS_accept,
+#endif
+	};
+	std::error_code ec;
+	for (const auto &e : std::filesystem::directory_iterator(
+		     "/proc/" + std::to_string(pid) + "/task", ec)) {
+		if (ec)
+			break;
+		auto leaf = e.path().filename().string();
+		pid_t tid = 0;
+		auto r = std::from_chars(leaf.data(), leaf.data() + leaf.size(), tid);
+		if (r.ec != std::errc{} || r.ptr != leaf.data() + leaf.size())
+			continue;
+		long nr = -1;
+		if (std::ifstream(e.path() / "syscall") >> nr &&
+		    std::find(std::begin(kWaits), std::end(kWaits), nr) !=
+			    std::end(kWaits))
+			return tid;
+	}
+	return std::nullopt;
+}
+
+#if defined(__x86_64__) || defined(__aarch64__)
+void *sigptr(int s) { return reinterpret_cast<void *>(static_cast<uintptr_t>(s)); }
+
+bool read_pc(pid_t pid, unsigned long long &pc)
+{
+#if defined(__x86_64__)
+	struct user_regs_struct regs {};
+#else
+	struct user_pt_regs regs {};
+#endif
+	struct iovec iov{ &regs, sizeof(regs) };
+	if (ptrace(PTRACE_GETREGSET, pid, sigptr(NT_PRSTATUS), &iov))
+		return false;
+#if defined(__x86_64__)
+	pc = regs.rip;
+#else
+	pc = regs.pc;
+#endif
+	return true;
+}
+
+bool at_syscall(pid_t pid, unsigned long long pc)
+{
+	errno = 0;
+	long insn = ptrace(PTRACE_PEEKTEXT, pid, reinterpret_cast<void *>(pc), nullptr);
+	if (errno)
+		return true;
+#if defined(__x86_64__)
+	auto op = static_cast<uint16_t>(insn); // syscall, sysenter, int $0x80
+	return op == 0x050f || op == 0x340f || op == 0x80cd;
+#else
+	return static_cast<uint32_t>(insn) == 0xd4000001; // svc #0
+#endif
+}
+
+char proc_state(pid_t pid)
+{
+	std::string line;
+	std::getline(std::ifstream("/proc/" + std::to_string(pid) + "/stat"), line);
+	auto p = line.rfind(')');
+	return (p == std::string::npos || p + 2 >= line.size()) ? '?' : line[p + 2];
+}
+
+bool wait_stopped(pid_t pid, int &status)
+{
+	while (waitpid(pid, &status, 0) < 0)
+		if (errno != EINTR)
+			return false;
+	return WIFSTOPPED(status);
+}
+
+// Plan 2B: leave the leader frozen at a main-exe safe point (SIGSTOP group
+// stop) for Frida's seize. Non-trap signals are replayed; failures fail open.
+bool freeze_at_main_exe_safepoint(pid_t pid)
+{
+	if (proc_state(pid) == 'T')
+		return false;
+	std::string base = "/proc/" + std::to_string(pid);
+	char exe[PATH_MAX];
+	ssize_t n = readlink((base + "/exe").c_str(), exe, sizeof(exe) - 1);
+	if (n <= 0)
+		return false;
+	exe[n] = '\0';
+	std::vector<std::pair<unsigned long long, unsigned long long>> ranges;
+	std::ifstream maps(base + "/maps");
+	for (std::string line; std::getline(maps, line);) {
+		unsigned long long start = 0, end = 0;
+		char perms[8] = {};
+		if (sscanf(line.c_str(), "%llx-%llx %7s", &start, &end, perms) == 3 &&
+		    perms[2] == 'x')
+			if (auto slash = line.find('/');
+			    slash != std::string::npos &&
+			    line.compare(slash, std::string::npos, exe) == 0)
+				ranges.emplace_back(start, end);
+	}
+	if (ranges.empty() || ptrace(PTRACE_SEIZE, pid, nullptr, nullptr))
+		return false;
+	int deliver_sig = 0, status = 0;
+	auto bail = [&]() {
+		ptrace(PTRACE_DETACH, pid, nullptr, sigptr(deliver_sig));
+		return false;
+	};
+	if (ptrace(PTRACE_INTERRUPT, pid, nullptr, nullptr) ||
+	    !wait_stopped(pid, status))
+		return bail();
+	if ((status >> 16) != PTRACE_EVENT_STOP &&
+	    WSTOPSIG(status) != SIGTRAP && WSTOPSIG(status) != SIGSTOP)
+		deliver_sig = WSTOPSIG(status);
+	// Never single-step a leader stopped inside or about to enter a syscall.
+	long nr = 0;
+	unsigned long long pc = 0;
+	if (!(std::ifstream(base + "/syscall") >> nr) || nr != -1 || !read_pc(pid, pc))
+		return bail();
+	for (int i = 0; i < 10000; ++i) {
+		if (at_syscall(pid, pc))
+			return bail();
+		int sig_to_deliver = std::exchange(deliver_sig, 0);
+		if (ptrace(PTRACE_SINGLESTEP, pid, nullptr, sigptr(sig_to_deliver)) ||
+		    !wait_stopped(pid, status) || !read_pc(pid, pc))
+			return bail();
+		int sig = WSTOPSIG(status);
+		if (sig != SIGTRAP) {
+			if ((status >> 16) != PTRACE_EVENT_STOP && sig != SIGSTOP)
+				deliver_sig = sig;
+			continue;
+		}
+		if (std::any_of(ranges.begin(), ranges.end(), [&](auto r) {
+			    return pc >= r.first && pc < r.second;
+		    }))
+			return ptrace(PTRACE_DETACH, pid, nullptr, sigptr(SIGSTOP)) ?
+				       bail() : true;
+	}
+	return bail();
+}
+#endif
+} // namespace
 #endif
 
 static int inject_by_frida(int pid, const char *inject_path, const char *arg)
@@ -322,9 +484,36 @@ static int inject_by_frida(int pid, const char *inject_path, const char *arg)
 	GBytes *bootstrap = g_bytes_new_static(
 		bpftime_frida_bootstrap_start,
 		bpftime_frida_bootstrap_end - bpftime_frida_bootstrap_start);
-	auto id = frida_injector_inject_library_blob_sync(
-		injector, pid, bootstrap, "bpftime_frida_bootstrap",
-		request.c_str(), nullptr, &err);
+	auto inject_tid = [&](pid_t tid) {
+		return frida_injector_inject_library_blob_sync(
+			injector, static_cast<guint>(tid), bootstrap,
+			"bpftime_frida_bootstrap", request.c_str(), nullptr,
+			&err);
+	};
+	// Plan 2A safe-wait TID; otherwise Plan 2B freezes the leader.
+	pid_t target_tid = pid;
+#if defined(__x86_64__) || defined(__aarch64__)
+	bool froze_leader = false;
+#endif
+	if (auto safe_tid = find_safe_wait_tid(pid))
+		target_tid = *safe_tid;
+#if defined(__x86_64__) || defined(__aarch64__)
+	else
+		froze_leader = freeze_at_main_exe_safepoint(pid);
+#endif
+	auto id = inject_tid(target_tid);
+#if defined(__x86_64__) || defined(__aarch64__)
+	// A Plan 2A worker may exit before Frida's seize: retry on the leader,
+	// then release any SIGSTOP group stop we own.
+	if (err && target_tid != pid && kill(pid, 0) == 0) {
+		g_error_free(err);
+		err = nullptr;
+		froze_leader = freeze_at_main_exe_safepoint(pid);
+		id = inject_tid(pid);
+	}
+	if (froze_leader && proc_state(pid) == 'T')
+		kill(pid, SIGCONT);
+#endif
 	g_bytes_unref(bootstrap);
 #else
 	auto id = frida_injector_inject_library_file_sync(injector, pid,

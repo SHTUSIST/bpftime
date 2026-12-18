@@ -27,6 +27,7 @@
 #include <fcntl.h>
 #include <grp.h>
 #include <signal.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -285,4 +286,63 @@ TEST_CASE("library discovery tolerates an inaccessible ancestor",
 		CHECK(WEXITSTATUS(status) == 1);
 		CHECK(output.find("Library not found") != std::string::npos);
 	}
+}
+
+// #860 safe point: a leader blocked in read() must not be stepped into it;
+// `bpftime attach` must return with the target neither stopped nor traced.
+TEST_CASE("attach returns when the target's main thread blocks in read",
+	  "[cli][attach]")
+{
+	const fs::path root =
+		fs::temp_directory_path() / unique_name("bpftime-attach-read");
+	fs::create_directories(root);
+	fs::copy_file(BPFTIME_CLI_BINARY, root / "bpftime");
+	std::ofstream(root / "libbpftime-agent.so").close();
+	int fds[2];
+	REQUIRE(pipe(fds) == 0);
+	pid_t target = fork();
+	REQUIRE(target >= 0);
+	if (target == 0) {
+		prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
+		for (char c;;)
+			(void)read(fds[0], &c, 1);
+	}
+	std::this_thread::sleep_for(std::chrono::milliseconds(200));
+	pid_t cli = fork();
+	REQUIRE(cli >= 0);
+	if (cli == 0) {
+		int null = open("/dev/null", O_WRONLY);
+		dup2(null, STDOUT_FILENO);
+		dup2(null, STDERR_FILENO);
+		auto exe = (root / "bpftime").string(), pid = std::to_string(target);
+		execl(exe.c_str(), exe.c_str(), "-i", root.c_str(), "attach",
+		      pid.c_str(), (char *)nullptr);
+		_exit(127);
+	}
+	int status = 0;
+	bool exited = false;
+	auto deadline = std::chrono::steady_clock::now() +
+			std::chrono::seconds(kExitTimeoutSeconds);
+	while (!exited && std::chrono::steady_clock::now() < deadline) {
+		if ((exited = waitpid(cli, &status, WNOHANG) == cli))
+			break;
+		std::this_thread::sleep_for(std::chrono::milliseconds(20));
+	}
+	if (!exited) {
+		kill(cli, SIGKILL);
+		waitpid(cli, &status, 0);
+	}
+	auto proc_status = read_file("/proc/" + std::to_string(target) + "/status");
+	kill(target, SIGKILL);
+	waitpid(target, nullptr, 0);
+	close(fds[0]);
+	close(fds[1]);
+	std::error_code ec;
+	fs::remove_all(root, ec);
+
+	INFO(proc_status);
+	REQUIRE(exited);
+	CHECK(proc_status.find("TracerPid:\t0\n") != std::string::npos);
+	CHECK(proc_status.find("State:\tT") == std::string::npos);
+	CHECK(proc_status.find("State:\tt") == std::string::npos);
 }
