@@ -1322,4 +1322,55 @@ TEST_CASE("Software perf event skips held lock, writes across fork, and recovers
 	REQUIRE(errno == EBUSY);
 }
 
+TEST_CASE("Out-of-process wall-clock mode samples blocked sleeping threads",
+	  "[perf_event][software_perf_event]")
+{
+	scoped_perf_shm env("SoftwarePerfWallClockShm");
+	pid_t child = fork();
+	REQUIRE(child >= 0);
+	if (child == 0) {
+		for (;;)
+			pause();
+		_exit(0);
+	}
+	env.child = child;
+	std::this_thread::sleep_for(std::chrono::milliseconds(80));
+
+	auto [map_fd, prog_fd] = create_counting_perf_prog("test_sw_wall");
+	int pfd = bpftime_add_software_perf_event(0, 0,
+						  PERF_COUNT_SW_CPU_CLOCK);
+	REQUIRE(pfd >= 0);
+	REQUIRE(bpftime_configure_software_perf_event(pfd, 50, true, child,
+						      true) == 0);
+	REQUIRE(bpftime_attach_perf_to_bpf(pfd, prog_fd) >= 0);
+
+	bpftime::software_perf_event_sampler sampler;
+	uint32_t k0 = 0;
+	auto read_cnt = [&]() -> uint64_t {
+		auto *p = static_cast<const uint64_t *>(
+			bpftime_map_lookup_elem(map_fd, &k0));
+		return p ? *p : 0;
+	};
+
+	// Default on-CPU mode: sleeping thread produces zero samples.
+	unsetenv("BPFTIME_PERF_WALL_CLOCK");
+	for (int i = 0; i < 6; ++i) {
+		sampler.poll();
+		std::this_thread::sleep_for(std::chrono::milliseconds(15));
+	}
+	const uint64_t on_cpu_cnt = read_cnt();
+	REQUIRE(on_cpu_cnt == 0);
+
+	// Opt-in wall-clock mode: sleeping thread is sampled continuously.
+	setenv("BPFTIME_PERF_WALL_CLOCK", "1", 1);
+	const auto end = std::chrono::steady_clock::now() +
+			 std::chrono::milliseconds(350);
+	while (std::chrono::steady_clock::now() < end) {
+		sampler.poll();
+		std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	}
+	unsetenv("BPFTIME_PERF_WALL_CLOCK");
+	REQUIRE(read_cnt() >= 5);
+}
+
 #endif

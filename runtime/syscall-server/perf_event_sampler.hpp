@@ -16,6 +16,7 @@
 #include "seccomp_raw_syscall.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -149,6 +150,8 @@ class software_perf_event_sampler {
 			reconcile_threads(specs);
 		}
 		drain_samples();
+		if (wall_clock_enabled())
+			sample_wall_clock_threads();
 	}
 
 	size_t attached_count() const noexcept { return entries_.size(); }
@@ -177,6 +180,47 @@ class software_perf_event_sampler {
 				++p;
 		}
 		return false;
+	}
+
+	static bool wall_clock_enabled() noexcept
+	{
+		uint64_t v = 0;
+		return parse_env_u64("BPFTIME_PERF_WALL_CLOCK", v) && v != 0;
+	}
+
+	static bool parse_proc_syscall_sp_pc(const char *buf, uint64_t &sp_out,
+					     uint64_t &pc_out) noexcept
+	{
+		if (!buf)
+			return false;
+		const char *p = buf;
+		while (*p == ' ' || *p == '\t')
+			++p;
+		if (*p == '\0' || *p == 'r') // "running"
+			return false;
+		// Format: <nr> <a0> <a1> <a2> <a3> <a4> <a5> <sp> <pc>
+		for (int i = 0; i < 7; ++i) {
+			while (*p && *p != ' ' && *p != '\t' && *p != '\n')
+				++p;
+			while (*p == ' ' || *p == '\t')
+				++p;
+			if (!*p || *p == '\n')
+				return false;
+		}
+		char *end1 = nullptr;
+		const uint64_t sp = std::strtoull(p, &end1, 0);
+		if (end1 == p)
+			return false;
+		p = end1;
+		while (*p == ' ' || *p == '\t')
+			++p;
+		char *end2 = nullptr;
+		const uint64_t pc = std::strtoull(p, &end2, 0);
+		if (end2 == p || sp == 0 || pc == 0)
+			return false;
+		sp_out = sp;
+		pc_out = pc;
+		return true;
 	}
 
 	static constexpr size_t DEFAULT_DATA_BYTES = 65536; // 64 KiB SPSC ring per tid (16x4KiB or 1x64KiB)
@@ -234,6 +278,32 @@ class software_perf_event_sampler {
 
     private:
 	static constexpr size_t MAX_SAMPLES_PER_POLL = 256;
+	static constexpr size_t MAX_WALL_SAMPLES_PER_TICK = 256;
+	static constexpr size_t WALL_STACK_BUF_BYTES = 8192;
+
+	static uint64_t monotonic_now_ns() noexcept
+	{
+		struct timespec ts {};
+		if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+			return 0;
+		return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL +
+		       static_cast<uint64_t>(ts.tv_nsec);
+	}
+
+	struct wall_target {
+		int prog_id = -1;
+		int64_t config = 0;
+		uint64_t period_ns = 50000000ULL, sample_period = 0;
+		int pid = 0, tid = 0;
+	};
+
+	template <typename Spec> static uint64_t spec_period_ns(const Spec &spec) noexcept
+	{
+		const uint64_t raw = spec.is_freq ?
+			(spec.rate > 0 ? 1000000000ULL / spec.rate : 50000000ULL) :
+			(spec.rate > 0 ? spec.rate : 50000000ULL);
+		return std::max<uint64_t>(raw, 1000000ULL);
+	}
 
 	struct tid_key {
 		int prog_id;
@@ -250,7 +320,7 @@ class software_perf_event_sampler {
 	};
 	struct perf_tid_entry {
 		int fd = -1, pid = 0, tid = 0, prog_id = -1;
-		uint64_t sample_period = 0, tail = 0;
+		uint64_t sample_period = 0, tail = 0, last_sample_ns = 0;
 		void *mmap_base = MAP_FAILED;
 		size_t mmap_len = 0, data_size = 0;
 		bool has_monotonic_time = false;
@@ -514,7 +584,10 @@ class software_perf_event_sampler {
 		missing_tls_logged_pids_.clear();
 		tls_cache_.clear();
 		next_tls_scan_.clear();
+		wall_targets_.clear();
 		drain_cursor_ = 0;
+		wall_cursor_ = 0;
+		last_wall_tick_ns_ = 0;
 		has_reconciled_ = false;
 		perf_open_err_logged_ = false;
 		perf_mmap_err_logged_ = false;
@@ -532,9 +605,12 @@ class software_perf_event_sampler {
 			uint64_t delta_ticks;
 		};
 		std::unordered_set<tid_key, tid_key_hash> live_keys;
-		std::unordered_set<int> live_tids, live_pids;
+		std::unordered_set<int> live_tids, live_pids, agent_pids;
 		std::vector<candidate> candidates;
 		std::vector<std::pair<int, int>> pid_tids;
+
+		shm_holder.global_shared_memory.iterate_all_pids_in_alive_agent_set(
+			[&](int pid) { if (pid > 0 && pid != self_pid) agent_pids.insert(pid); });
 
 		for (size_t si = 0; si < specs.size(); ++si) {
 			const auto &spec = specs[si];
@@ -543,9 +619,7 @@ class software_perf_event_sampler {
 				live_pids.insert(spec.target_pid);
 				collect_proc_tids(spec.target_pid, pid_tids);
 			} else {
-				std::unordered_set<int> pids;
-				shm_holder.global_shared_memory.iterate_all_pids_in_alive_agent_set(
-					[&](int pid) { if (pid > 0 && pid != self_pid) pids.insert(pid); });
+				std::unordered_set<int> pids = agent_pids;
 				collect_same_uid_pids(self_pid, pids);
 				for (int pid : pids) {
 					live_pids.insert(pid);
@@ -677,7 +751,7 @@ class software_perf_event_sampler {
 				break;
 			}
 			perf_tid_entry e{ static_cast<int>(fd), c.pid, c.tid, spec.prog_id,
-					  spec.is_freq ? 0 : pe.sample_period, 0,
+					  spec.is_freq ? 0 : pe.sample_period, 0, 0,
 					  reinterpret_cast<void *>(map_ret), mmap_len, data_size,
 					  pe.use_clockid != 0, {} };
 			char cpath[64];
@@ -685,6 +759,14 @@ class software_perf_event_sampler {
 			if (size_t n = read_proc_file(cpath, e.comm, sizeof(e.comm)); n > 0 && e.comm[n - 1] == '\n')
 				e.comm[n - 1] = '\0';
 			entries_.emplace(key, e);
+		}
+		wall_targets_.clear();
+		for (const auto &c : candidates) {
+			const auto &spec = specs[c.spec_idx];
+			if (spec.target_pid <= 0 && !agent_pids.empty() && !agent_pids.count(c.pid))
+				continue;
+			wall_targets_.push_back({ spec.prog_id, spec.config, spec_period_ns(spec),
+						  spec.is_freq ? 0 : spec.rate, c.pid, c.tid });
 		}
 	}
 
@@ -698,7 +780,7 @@ class software_perf_event_sampler {
 			std::memcpy(dst + first, ring, len - first);
 	}
 
-	void handle_sample(const perf_tid_entry &e, const uint8_t *rec, size_t len)
+	void handle_sample(perf_tid_entry &e, const uint8_t *rec, size_t len)
 	{
 		size_t off = sizeof(struct perf_event_header);
 		if (off + 32 > len)
@@ -709,6 +791,7 @@ class software_perf_event_sampler {
 		const uint64_t sample_time = load_unaligned<uint64_t>(rec + off + 16);
 		const uint64_t abi = load_unaligned<uint64_t>(rec + off + 24);
 		off += 32;
+		e.last_sample_ns = e.has_monotonic_time ? sample_time : monotonic_now_ns();
 
 		struct bpf_perf_event_data ctx {};
 		ctx.sample_period = e.sample_period;
@@ -781,6 +864,100 @@ class software_perf_event_sampler {
 		uint64_t ret = 0;
 		(void)prog->bpftime_prog_exec(&ctx, sizeof(ctx), &ret);
 		current_perf_sample_override = prev_ov;
+	}
+
+	void sample_wall_clock_threads()
+	{
+		const uint64_t now_ns = monotonic_now_ns();
+		if (now_ns == 0 || wall_targets_.empty())
+			return;
+		uint64_t min_period_ns = wall_targets_[0].period_ns;
+		for (size_t i = 1; i < wall_targets_.size(); ++i)
+			min_period_ns = std::min(min_period_ns, wall_targets_[i].period_ns);
+		if (last_wall_tick_ns_ != 0 && now_ns - last_wall_tick_ns_ < min_period_ns)
+			return;
+		last_wall_tick_ns_ = now_ns;
+
+		const size_t n_targets = wall_targets_.size();
+		const size_t max_snap = std::min<size_t>(
+			configured_stack_sample_bytes(), WALL_STACK_BUF_BYTES);
+		std::array<uint8_t, WALL_STACK_BUF_BYTES> stack_buf{};
+		const size_t count = std::min<size_t>(n_targets, MAX_WALL_SAMPLES_PER_TICK);
+		const size_t start = wall_cursor_ % n_targets;
+		wall_cursor_ = (start + count) % n_targets;
+
+		for (size_t i = 0; i < count; ++i) {
+			const auto &t = wall_targets_[(start + i) % n_targets];
+			auto eit = entries_.find({ t.prog_id, t.config, t.tid });
+			if (eit != entries_.end() && eit->second.last_sample_ns != 0 &&
+			    now_ns >= eit->second.last_sample_ns &&
+			    now_ns - eit->second.last_sample_ns < t.period_ns)
+				continue;
+
+			char path[64], sbuf[256];
+			std::snprintf(path, sizeof(path), "/proc/%d/task/%d/syscall", t.pid, t.tid);
+			uint64_t user_sp = 0, user_pc = 0;
+			if (read_proc_file(path, sbuf, sizeof(sbuf)) == 0 ||
+			    !parse_proc_syscall_sp_pc(sbuf, user_sp, user_pc)) {
+				if (eit != entries_.end() && eit->second.last_sample_ns != 0 &&
+				    now_ns >= eit->second.last_sample_ns &&
+				    now_ns - eit->second.last_sample_ns < t.period_ns * 2)
+					continue;
+				user_sp = 0;
+				user_pc = 0;
+			}
+
+			const uint8_t *stack_ptr = nullptr;
+			size_t stack_len = 0;
+			if (user_sp != 0 && max_snap > 0) {
+				const size_t to_page = 4096u - (static_cast<size_t>(user_sp) & 4095u);
+				const size_t fallback = std::min(max_snap, to_page);
+				if (raw_vm_read(t.pid, static_cast<uintptr_t>(user_sp), stack_buf.data(), max_snap)) {
+					stack_ptr = stack_buf.data();
+					stack_len = max_snap;
+				} else if (fallback >= 16 &&
+					   raw_vm_read(t.pid, static_cast<uintptr_t>(user_sp), stack_buf.data(), fallback)) {
+					stack_ptr = stack_buf.data();
+					stack_len = fallback;
+				}
+			}
+
+			bpftime_prog *prog = ctx_.find_instantiated_prog(t.prog_id);
+			if (!prog) {
+				(void)ctx_.instantiate_progs_from_handlers(bpftime_get_runtime_config());
+				if (!(prog = ctx_.find_instantiated_prog(t.prog_id)))
+					continue;
+			}
+
+			struct bpf_perf_event_data ctx {};
+			ctx.sample_period = t.sample_period;
+#if defined(__x86_64__)
+			ctx.regs.rsp = user_sp;
+			ctx.regs.rip = user_pc;
+			ctx.regs.cs = 0x33;
+			ctx.regs.ss = 0x2b;
+#elif defined(__aarch64__)
+			ctx.regs.sp = user_sp;
+			ctx.regs.pc = user_pc;
+#endif
+			char comm_buf[16]{};
+			const char *comm_ptr = (eit != entries_.end() && eit->second.comm[0]) ? eit->second.comm : nullptr;
+			if (!comm_ptr) {
+				std::snprintf(path, sizeof(path), "/proc/%d/task/%d/comm", t.pid, t.tid);
+				if (size_t cn = read_proc_file(path, comm_buf, sizeof(comm_buf)); cn > 0) {
+					if (comm_buf[cn - 1] == '\n')
+						comm_buf[cn - 1] = '\0';
+					comm_ptr = comm_buf[0] ? comm_buf : nullptr;
+				}
+			}
+			perf_sample_override ov{ t.pid, t.tid, resolve_thread_tls(t.pid, t.tid),
+						 user_sp, stack_ptr, stack_len, comm_ptr, now_ns };
+			const auto *prev_ov = current_perf_sample_override;
+			current_perf_sample_override = &ov;
+			uint64_t ret = 0;
+			(void)prog->bpftime_prog_exec(&ctx, sizeof(ctx), &ret);
+			current_perf_sample_override = prev_ov;
+		}
 	}
 
 	size_t drain_async_tail_calls_locked() noexcept
@@ -903,7 +1080,9 @@ class software_perf_event_sampler {
 	std::unordered_set<int> missing_tls_logged_pids_;
 	std::unordered_map<uint64_t, uint64_t> tls_cache_;
 	std::unordered_map<int, std::chrono::steady_clock::time_point> next_tls_scan_;
-	size_t drain_cursor_ = 0;
+	std::vector<wall_target> wall_targets_;
+	size_t drain_cursor_ = 0, wall_cursor_ = 0;
+	uint64_t last_wall_tick_ns_ = 0;
 	bool has_polled_ = false, has_reconciled_ = false;
 	bool perf_open_err_logged_ = false, perf_mmap_err_logged_ = false;
 	uint32_t atc_cursor_ = 0;

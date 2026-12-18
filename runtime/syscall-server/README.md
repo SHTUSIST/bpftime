@@ -110,6 +110,13 @@ and every `PERF_TYPE_SOFTWARE` config other than these two and
   (default 8192, clamped to 1024..65528) and `BPFTIME_PERF_RING_PAGES` the
   data pages of each thread's ring (default 16, rounded up to a power of two,
   at most 1024).
+- `BPFTIME_PERF_WALL_CLOCK=1` (default `0`, off) enables wall-clock sampling of
+  threads that are blocked or sleeping off-CPU (for example in `futex`,
+  `epoll_wait`, or device synchronization). On each sampling interval, any
+  tracked thread without a recent on-CPU sample is sampled out-of-process from
+  `/proc/<pid>/task/<tid>/syscall`, bounded `process_vm_readv` user-stack reads
+  (up to 8192 bytes), and cached thread TLS (`fsbase`), capped at 256 threads
+  per tick round-robin.
 - The process must be allowed to open perf events on its targets
   (`kernel.perf_event_paranoid` <= 2 for user-only sampling of same-UID
   processes).
