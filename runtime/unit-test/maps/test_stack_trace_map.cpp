@@ -32,7 +32,11 @@ TEST_CASE("Test stack trace map 1")
 			REQUIRE(query_result[i] == test_stack[i]);
 	}
 	REQUIRE(impl.elem_delete(&id1) == 0);
-	REQUIRE((impl.elem_lookup(&id1) == nullptr && errno == ENOENT));
+	errno = EAGAIN;
+	REQUIRE(impl.elem_lookup(&id1) == nullptr);
+	REQUIRE(errno == EAGAIN);
+	REQUIRE(impl.elem_delete(&id1) == -ENOENT);
+	REQUIRE(errno == EAGAIN);
 }
 static std::map<int, std::vector<std::vector<uint64_t> > >
 make_collision(int max_entries, int total_count, int vector_size)

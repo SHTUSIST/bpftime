@@ -34,7 +34,7 @@ void *stack_trace_map_impl::elem_lookup(const void *key)
 		return nullptr;
 	uint64_t *s = slot(index);
 	if (__atomic_load_n(s, __ATOMIC_ACQUIRE) == 0)
-		return errno = ENOENT, nullptr;
+		return nullptr;
 	// Frames stay zero-padded beyond the recorded count.
 	return s + 1;
 }
@@ -46,13 +46,13 @@ int stack_trace_map_impl::remove_locked(const void *key, void *value_out,
 {
 	long index = checked_index(key);
 	if (index < 0)
-		return -1;
+		return static_cast<int>(index);
 	return with_robust_shm_lock(
 		true, from_syscall, stripes[index % LOCK_STRIPES],
 		[&]() -> int {
 			uint64_t *s = slot(index);
 			if (__atomic_load_n(s, __ATOMIC_ACQUIRE) == 0)
-				return errno = ENOENT, -1;
+				return -ENOENT;
 			if (value_out && max_stack_entries > 0)
 				std::memcpy(value_out, s + 1,
 					    size_t(max_stack_entries) *

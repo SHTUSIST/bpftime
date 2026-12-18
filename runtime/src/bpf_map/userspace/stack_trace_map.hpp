@@ -39,9 +39,9 @@ class stack_trace_map_impl {
 	long checked_index(const void *key) const
 	{
 		if (key == nullptr)
-			return errno = EINVAL, -1;
+			return -EINVAL;
 		uint32_t index = *static_cast<const uint32_t *>(key);
-		return index < max_entries ? index : (errno = ENOENT, -1);
+		return index < max_entries ? index : -ENOENT;
 	}
 	int remove_locked(const void *key, void *value_out, bool from_syscall);
 
@@ -70,7 +70,7 @@ class stack_trace_map_impl {
 	{
 		SPDLOG_ERROR(
 			"get_next_key is not supported by stack_trace_map");
-		return errno = ENOTSUP, -1;
+		return -ENOTSUP;
 	}
 	int fill_stack_trace(const uint64_t *frames, size_t count,
 			     bool discard_old_one,
