@@ -14,11 +14,13 @@ namespace stack_trace_map
 {
 static inline uint64_t hash_stack_frames(const uint64_t *frames, size_t count)
 {
-	using boost::hash_combine;
-	size_t seed = 0;
-	hash_combine(seed, count);
+	auto combine = [](uint64_t seed, uint64_t v) {
+		return seed ^ (v + 0x9e3779b97f4a7c15ULL + (seed << 6) +
+			       (seed >> 2));
+	};
+	uint64_t seed = combine(0, count);
 	for (size_t i = 0; i < count; ++i)
-		hash_combine(seed, frames[i]);
+		seed = combine(seed, frames[i]);
 	return seed;
 }
 } // namespace stack_trace_map
