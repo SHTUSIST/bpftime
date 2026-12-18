@@ -16,47 +16,31 @@ namespace attach
 {
 inline std::string demangle_symbol(const char *name)
 {
-	if (name == nullptr)
-		return {};
+	if (!name) return {};
 	int status = 0;
-	char *demangled = abi::__cxa_demangle(name, nullptr, nullptr, &status);
-	if (status == 0 && demangled != nullptr) {
-		std::string out(demangled);
-		std::free(demangled);
-		return out;
-	}
-	std::free(demangled);
-	return std::string(name);
+	char *d = abi::__cxa_demangle(name, nullptr, nullptr, &status);
+	std::string out = (status == 0 && d) ? d : name;
+	std::free(d);
+	return out;
 }
 
-template <class Fn>
-inline void run_parallel_indexed(size_t count, Fn &&fn)
+template <class Fn> inline void run_parallel_indexed(size_t count, Fn &&fn)
 {
-	if (count == 0)
-		return;
 	const size_t workers = std::min<size_t>(
 		count, std::max<size_t>(1, std::thread::hardware_concurrency()));
 	if (workers <= 1) {
-		for (size_t i = 0; i < count; ++i)
-			fn(i);
+		for (size_t i = 0; i < count; ++i) fn(i);
 		return;
 	}
 	std::atomic<size_t> next{ 0 };
 	std::vector<std::thread> threads;
 	threads.reserve(workers);
-	for (size_t w = 0; w < workers; ++w) {
+	for (size_t w = 0; w < workers; ++w)
 		threads.emplace_back([&]() {
-			for (;;) {
-				const size_t idx =
-					next.fetch_add(1, std::memory_order_relaxed);
-				if (idx >= count)
-					break;
-				fn(idx);
-			}
+			for (size_t i; (i = next.fetch_add(1, std::memory_order_relaxed)) < count;)
+				fn(i);
 		});
-	}
-	for (auto &t : threads)
-		t.join();
+	for (auto &t : threads) t.join();
 }
 extern "C" {
 typedef struct {
