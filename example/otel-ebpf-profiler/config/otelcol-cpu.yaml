@@ -2,11 +2,9 @@ receivers:
   profiling:
     reporter_interval: 3s
     reporter_jitter: 0
-
 exporters:
   debug:
     verbosity: detailed
-
 service:
   pipelines:
     profiles:

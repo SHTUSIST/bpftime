@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: MIT
 #include <stdint.h>
 
-static volatile uint64_t sink = 0;
+static volatile uint64_t sink;
 
 __attribute__((noinline)) static uint64_t c_hot_leaf(uint64_t x)
 {
-	for (int i = 0; i < 64; ++i) {
+	for (int i = 0; i < 64; ++i)
 		x = x * 6364136223846793005ULL + 1442695040888963407ULL;
-	}
 	return x;
 }
 
@@ -18,14 +17,11 @@ __attribute__((noinline)) static uint64_t c_mid_compute(uint64_t x)
 
 __attribute__((noinline)) static uint64_t c_outer_dispatch(uint64_t x)
 {
-	return c_mid_compute(x + 1ULL);
+	return c_mid_compute(x + 1);
 }
 
 int main(void)
 {
-	uint64_t acc = 1;
-	for (;;) {
-		acc = c_outer_dispatch(acc);
-		sink = acc;
-	}
+	for (;;)
+		sink = c_outer_dispatch(sink);
 }

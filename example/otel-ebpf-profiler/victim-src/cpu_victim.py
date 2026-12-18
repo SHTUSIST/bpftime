@@ -17,9 +17,8 @@ def py_outer_dispatch(n: int) -> int:
 
 
 def py_main() -> None:
-    acc = 0
     while True:
-        acc ^= py_outer_dispatch(400)
+        py_outer_dispatch(400)
 
 
 if __name__ == "__main__":
