@@ -7,8 +7,13 @@ dispatcher) and runs each subtest in its own process under the syscall server.
 Kernel sources are fetched at CI time, never vendored. Skeleton-based
 map_tests need kernel-only program types and are not built. Static subtests
 run twice like test_maps' main() (flags 0 and BPF_F_NO_PREALLOC).
+
+Every (subtest, map_flags) entry in EXPECTED_PASS must genuinely pass (zero
+regression); graceful skips (skips > 0, tracked in EXPECTED_SKIP) exit with
+status 77 and are never counted as passing coverage. Pass --fast for the
+deterministic PR gate subset, or omit it for full 44-row nightly discovery.
 """
-import argparse, contextlib, json, os, subprocess, sys
+import argparse, contextlib, json, os, signal, subprocess, sys
 
 # (subtest, takes (task, data) arguments)
 STATIC_TESTS = [("test_hashmap", 1), ("test_hashmap_percpu", 1),
@@ -23,6 +28,43 @@ STATIC_TESTS = [("test_hashmap", 1), ("test_hashmap_percpu", 1),
 TRUNNER_FILES = ["array_map_batch_ops", "htab_map_batch_ops",
     "lpm_trie_map_batch_ops", "lpm_trie_map_get_next_key", "map_in_map_batch_ops"]
 BPF_PROGS = ["test_map_in_map", "test_map_in_map_invalid"]
+SKIP_EXIT_CODE = 77
+
+# Exact sorted (subtest, map_flags) pairs that genuinely pass on bpftime.
+# Any regression here fails CI; add newly passing rows surfaced by full runs.
+EXPECTED_PASS = [
+    ("test_array_map_batch_ops", "0"),
+    ("test_arraymap", "0"),
+    ("test_arraymap", "1"),
+    ("test_arraymap_percpu", "0"),
+    ("test_arraymap_percpu", "1"),
+    ("test_arraymap_percpu_many_keys", "0"),
+    ("test_arraymap_percpu_many_keys", "1"),
+    ("test_hashmap", "0"),
+    ("test_hashmap", "1"),
+    ("test_hashmap_percpu", "0"),
+    ("test_hashmap_percpu", "1"),
+    ("test_hashmap_walk", "0"),
+    ("test_hashmap_walk", "1"),
+    ("test_hashmap_zero_seed", "0"),
+    ("test_hashmap_zero_seed", "1"),
+    ("test_htab_map_batch_ops", "0"),
+    ("test_lpm_trie_map_get_next_key", "0"),
+    ("test_map_rdonly", "0"),
+    ("test_map_rdonly", "1"),
+    ("test_map_wronly", "0"),
+    ("test_map_wronly", "1"),
+    ("test_queuemap", "0"),
+    ("test_queuemap", "1"),
+    ("test_stackmap", "0"),
+    ("test_stackmap", "1"),
+]
+# Graceful skips (unsupported map types where test_maps increments skips);
+# tracked separately so skips are never counted as passing coverage.
+EXPECTED_SKIP = [
+    ("test_sockmap", "0"),
+    ("test_sockmap", "1"),
+]
 
 
 def runner_c():
@@ -43,15 +85,15 @@ int main(int argc, char **argv)
 	map_opts.map_flags = argc > 2 ? (unsigned int)strtoul(argv[2], NULL, 0) : 0;
 	srand(time(NULL));
 	libbpf_set_strict_mode(LIBBPF_STRICT_ALL);
-#define C0(n) if (!strcmp(name, #n)) { n(); return 0; }
-#define C2(n) if (!strcmp(name, #n)) { n(0, NULL); return 0; }
+#define C0(n) if (!strcmp(name, #n)) { n(); return skips ? %d : 0; }
+#define C2(n) if (!strcmp(name, #n)) { n(0, NULL); return skips ? %d : 0; }
 %s#define DEFINE_TEST(n) C0(test_##n)
 #include <map_tests/tests.h>
 #undef DEFINE_TEST
 	fprintf(stderr, "unknown subtest %%s\\n", name);
 	return 2;
 }
-""" % dispatch
+""" % (SKIP_EXIT_CODE, SKIP_EXIT_CODE, dispatch)
 
 
 def run(cmd):
@@ -68,7 +110,10 @@ def main():
     p.add_argument("--syscall-server", required=True)
     p.add_argument("--workdir", required=True)
     p.add_argument("--clang", default="clang")
-    p.add_argument("--min-passed", type=int, required=True)
+    p.add_argument("--fast", action="store_true",
+                   help="run only EXPECTED_PASS for fast PR gating")
+    p.add_argument("--min-passed", type=int, default=None,
+                   help="minimum passing subtests (default: len(EXPECTED_PASS))")
     p.add_argument("--timeout", type=int, default=120)
     p.add_argument("--output", default="kernel-map-tests.json")
     a = p.parse_args()
@@ -95,6 +140,19 @@ def main():
         f.write("/* Generated header, do not edit */\n" + "".join(sorted(out.splitlines(True))))
     trunner = sorted(l[len("DEFINE_TEST("):-1] for l in out.split())
 
+    all_rows = [(n, "0") for n, _ in STATIC_TESTS]
+    all_rows += [(n, "1") for n, _ in STATIC_TESTS]  # BPF_F_NO_PREALLOC
+    all_rows += [("test_" + n, "0") for n in trunner]
+    known = set(all_rows)
+    expected_pass = set(EXPECTED_PASS)
+    expected_skip = set(EXPECTED_SKIP)
+    missing = sorted((expected_pass | expected_skip) - known)
+    if missing:
+        sys.exit("expected list entries missing from suite: %s" % missing)
+    overlap = sorted(expected_pass & expected_skip)
+    if overlap:
+        sys.exit("entries in both EXPECTED_PASS and EXPECTED_SKIP: %s" % overlap)
+
     objs = []
     def cc(src, obj, flags=cflags):
         run([a.clang] + flags + ["-c", src, "-o", obj]); objs.append(obj)
@@ -112,25 +170,36 @@ def main():
     run([a.clang] + objs + [os.path.join(a.libbpf, "libbpf.a"),
         "-lelf", "-lz", "-lrt", "-lpthread", "-lm", "-o", binary])
 
-    rows = [(n, "0") for n, _ in STATIC_TESTS]
-    rows += [(n, "1") for n, _ in STATIC_TESTS]  # BPF_F_NO_PREALLOC
-    rows += [("test_" + n, "0") for n in trunner]
+    rows = list(EXPECTED_PASS) if a.fast else all_rows
+    pid = os.getpid()
     results = []
     for name, flags in rows:
-        shm = "bpftime_kernel_maps_%d" % len(results)
+        shm = "bpftime_kernel_maps_%d_%d" % (pid, len(results))
         env = dict(os.environ, LD_PRELOAD=os.path.abspath(a.syscall_server),
                    BPFTIME_GLOBAL_SHM_NAME=shm,
                    BPFTIME_LOG_OUTPUT=os.environ.get("BPFTIME_LOG_OUTPUT", "/dev/null"))
+        proc = subprocess.Popen([binary, name, flags], cwd=wd, env=env,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, start_new_session=True)
         try:
-            proc = subprocess.run([binary, name, flags], cwd=wd, env=env,
-                                  capture_output=True, text=True, timeout=a.timeout)
-            rc, detail = proc.returncode, (proc.stdout + proc.stderr).strip()
+            out_s, err_s = proc.communicate(timeout=a.timeout)
+            rc, detail = proc.returncode, (out_s + err_s).strip()
         except subprocess.TimeoutExpired:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            proc.communicate()
             rc, detail = -1, "timeout after %ds" % a.timeout
         finally:
             with contextlib.suppress(FileNotFoundError):
                 os.remove("/dev/shm/" + shm)
-        status = "pass" if rc == 0 else ("timeout" if rc == -1 else "fail")
+        if rc == 0:
+            status = "pass"
+        elif rc == SKIP_EXIT_CODE:
+            status = "skip"
+        elif rc == -1:
+            status = "timeout"
+        else:
+            status = "fail"
         results.append({"subtest": name, "map_flags": flags, "status": status,
                         "rc": rc, "detail": detail.splitlines()[-1][:160] if detail else ""})
         print("%-38s flags=%s %s" % (name, flags, status), flush=True)
@@ -140,25 +209,57 @@ def main():
     totals = {}
     for r in results:
         totals[r["status"]] = totals.get(r["status"], 0) + 1
-    lines = ["### Kernel test_maps selftests on bpftime", "",
+    by_key = {(r["subtest"], r["map_flags"]): r for r in results}
+    regressions = [by_key[k] for k in EXPECTED_PASS if by_key[k]["status"] != "pass"]
+    promoted = [] if a.fast else [
+        r for r in results
+        if r["status"] == "pass" and (r["subtest"], r["map_flags"]) not in expected_pass
+    ]
+    mode = "fast PR gate" if a.fast else "full discovery"
+    lines = ["### Kernel test_maps selftests on bpftime (%s)" % mode, "",
              "| status | subtests |", "| --- | ---: |"]
     lines += ["| %s | %d |" % kv for kv in sorted(totals.items())]
-    bad = [r for r in results if r["status"] != "pass"]
-    if bad:
-        lines += ["", "<details><summary>Subtests that did not pass</summary>", "",
+    if regressions:
+        lines += ["", "#### Regressions in `EXPECTED_PASS`", "",
                   "| subtest | flags | status | detail |", "| --- | --- | --- | --- |"]
-        lines += ["| %s | %s | %s | %s |" % (r["subtest"], r["map_flags"], r["status"], r["detail"]) for r in bad]
+        lines += ["| %s | %s | %s | %s |" % (r["subtest"], r["map_flags"], r["status"], r["detail"])
+                  for r in regressions]
+    if promoted:
+        lines += ["", "#### Newly passing promotion candidates (add to `EXPECTED_PASS`)", "",
+                  "| subtest | flags | detail |", "| --- | --- | --- |"]
+        lines += ["| %s | %s | %s |" % (r["subtest"], r["map_flags"], r["detail"])
+                  for r in promoted]
+    non_pass = [r for r in results if r["status"] != "pass"]
+    if non_pass:
+        lines += ["", "<details><summary>Subtests that did not pass</summary>", "",
+                  "| subtest | flags | status | expected | detail |",
+                  "| --- | --- | --- | --- | --- |"]
+        for r in non_pass:
+            k = (r["subtest"], r["map_flags"])
+            exp = "pass" if k in expected_pass else ("skip" if k in expected_skip else "known-gap")
+            lines.append("| %s | %s | %s | %s | %s |" % (
+                r["subtest"], r["map_flags"], r["status"], exp, r["detail"]))
         lines += ["", "</details>"]
     text = "\n".join(lines) + "\n"
     print(text)
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
             f.write(text)
+
+    failed = False
+    if regressions:
+        names = ", ".join("%s(flags=%s:%s)" % (r["subtest"], r["map_flags"], r["status"])
+                          for r in regressions)
+        print("::error title=kernel test_maps regression::%d EXPECTED_PASS subtest(s) regressed: %s"
+              % (len(regressions), names))
+        failed = True
     passed = totals.get("pass", 0)
-    if passed < a.min_passed:
-        print("::error title=kernel test_maps below floor::%d passed, floor %d" % (passed, a.min_passed))
-        return 1
-    return 0
+    min_passed = len(EXPECTED_PASS) if a.min_passed is None else a.min_passed
+    if passed < min_passed:
+        print("::error title=kernel test_maps below floor::%d passed, floor %d"
+              % (passed, min_passed))
+        failed = True
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

@@ -1,8 +1,9 @@
 name: Kernel map selftests on bpftime
 
 # Builds the kernel's unmodified test_maps and runs each subtest in its own
-# process under the syscall server. Nightly; the summary lists subtests that
-# do not pass and the job fails only below the --min-passed floor.
+# process under the syscall server. Pull requests run the fast exact
+# EXPECTED_PASS gate; schedule and workflow_dispatch run all 44 subtests for
+# discovery while enforcing the same zero-regression pass list.
 on:
   schedule:
     - cron: "23 3 * * *"
@@ -10,8 +11,13 @@ on:
   pull_request:
     branches: ["master"]
     paths:
+      - "runtime/src/bpf_map/**"
+      - "runtime/src/handler/map_handler.*"
+      - "runtime/src/bpftime_shm*"
+      - "runtime/syscall-server/**"
       - ".github/workflows/test-kernel-map-selftests.yml"
       - ".github/script/run_kernel_map_tests.py"
+      - "!**.md"
 
 permissions:
   contents: read
@@ -52,12 +58,20 @@ jobs:
             '/tools/testing/selftests/bpf/*' '/tools/include/' \
             '/tools/arch/x86/include/uapi/' '/tools/lib/' '/kernel/bpf/'
       - name: Run test_maps on bpftime
-        # Raise the floor whenever another subtest passes; never lower it.
+        # PRs run --fast (exact EXPECTED_PASS gate); schedule/workflow_dispatch
+        # run full discovery and enforce the same EXPECTED_PASS pass list.
+        env:
+          EVENT_NAME: ${{ github.event_name }}
         run: |
-          python3 .github/script/run_kernel_map_tests.py --kernel-src "$RUNNER_TEMP/linux" \
+          args=()
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            args+=(--fast)
+          fi
+          python3 .github/script/run_kernel_map_tests.py "${args[@]}" \
+            --kernel-src "$RUNNER_TEMP/linux" \
             --clang clang-15 --libbpf build/libbpf \
             --syscall-server build/runtime/syscall-server/libbpftime-syscall-server.so \
-            --workdir "$RUNNER_TEMP/kernel-map-tests" --min-passed 20 \
+            --workdir "$RUNNER_TEMP/kernel-map-tests" \
             --output "$RUNNER_TEMP/kernel-map-tests.json"
       - name: Upload the per-subtest results
         if: always()
